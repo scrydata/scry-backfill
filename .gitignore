@@ -1,0 +1,33 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Testing
+*.profraw
+*.profdata
+lcov.info
+
+# Benchmarks
+/target/criterion/
+
+# Environment
+.env
+.env.local
+config.local.toml
+scry-backfill.local.toml
+
+# Logs
+*.log
+
+# Data
+/data/

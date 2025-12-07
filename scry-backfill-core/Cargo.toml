@@ -1,0 +1,54 @@
+[package]
+name = "scry-backfill-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core abstractions for scry-backfill database replication"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Async runtime
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+pin-project = { workspace = true }
+
+# HTTP server (HTTP/2 support)
+axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+
+# Serialization & config
+serde = { workspace = true }
+serde_json = { workspace = true }
+config = { workspace = true }
+flexbuffers = { workspace = true }
+toml = { workspace = true }
+
+# Resilience
+rand = { workspace = true }
+
+# Observability
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+hdrhistogram = { workspace = true }
+prometheus = { workspace = true }
+
+# Utilities
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+dashmap = { workspace = true }
+constant_time_eq = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tokio-test = { workspace = true }
+mockall = { workspace = true }
+tempfile = { workspace = true }
