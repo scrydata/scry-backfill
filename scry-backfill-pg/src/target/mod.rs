@@ -11,6 +11,9 @@ use scry_backfill_core::protocol::{
     ChangeEvent, ChangeOperation, Progress, Row, TableMetadata, TableRef, TargetWriter,
     Value, WriteResult,
 };
+use scry_protocol::database_event::{
+    ColumnValue, DatabaseEvent, OperationType, Row as DbRow,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -21,7 +24,7 @@ use tracing::{debug, info, trace, warn};
 use copy_writer::CopyBinaryWriter;
 use ddl::{generate_create_schema, generate_create_table};
 
-use crate::types::{oid, quote_ident};
+use crate::types::{decode_pg_binary, oid, quote_ident};
 
 /// PostgreSQL target writer.
 pub struct PostgresTargetWriter {
@@ -414,6 +417,389 @@ impl PostgresTargetWriter {
                 Ok(Box::new(strings))
             }
         }
+    }
+
+    // ========================================================================
+    // DatabaseEvent handling methods (new unified event format)
+    // ========================================================================
+
+    /// Apply a single DatabaseEvent to the target.
+    pub async fn apply_database_event(&mut self, event: &DatabaseEvent) -> Result<()> {
+        match event.operation {
+            OperationType::Insert => self.apply_db_insert(event).await,
+            OperationType::Update => self.apply_db_update(event).await,
+            OperationType::Delete => self.apply_db_delete(event).await,
+            OperationType::Truncate => self.apply_db_truncate(event).await,
+            OperationType::SnapshotRow => self.apply_db_insert(event).await, // Snapshot rows are inserts
+            OperationType::Begin => {
+                self.begin_transaction().await?;
+                Ok(())
+            }
+            OperationType::Commit => {
+                self.commit_transaction().await?;
+                Ok(())
+            }
+            OperationType::Rollback => {
+                self.rollback_transaction().await?;
+                Ok(())
+            }
+            OperationType::SnapshotBegin | OperationType::SnapshotEnd => {
+                // These are markers, no action needed
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply multiple DatabaseEvents to the target.
+    pub async fn apply_database_events(&mut self, events: Vec<DatabaseEvent>) -> Result<WriteResult> {
+        let mut result = WriteResult::default();
+
+        for event in events {
+            match self.apply_database_event(&event).await {
+                Ok(()) => {
+                    if !matches!(
+                        event.operation,
+                        OperationType::Begin
+                            | OperationType::Commit
+                            | OperationType::Rollback
+                            | OperationType::SnapshotBegin
+                            | OperationType::SnapshotEnd
+                    ) {
+                        result.rows_written += 1;
+                    }
+                }
+                Err(e) => {
+                    result.rows_failed += 1;
+                    result.errors.push(e.to_string());
+                    warn!(error = %e, "Failed to apply DatabaseEvent");
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Write a batch of snapshot rows using COPY.
+    pub async fn write_database_events_batch(
+        &mut self,
+        table: &TableRef,
+        events: Vec<DatabaseEvent>,
+    ) -> Result<WriteResult> {
+        if events.is_empty() {
+            return Ok(WriteResult::default());
+        }
+
+        let info = self.get_cached_info(table)?.clone();
+        let mut client = self.client.write().await;
+        let client = client
+            .as_mut()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        // Build COPY command
+        let columns: Vec<String> = info.column_names.iter().map(|c| quote_ident(c)).collect();
+        let copy_cmd = format!(
+            "COPY {}.{} ({}) FROM STDIN WITH (FORMAT binary)",
+            quote_ident(&table.schema),
+            quote_ident(&table.name),
+            columns.join(", ")
+        );
+
+        debug!(
+            table = %table,
+            events = events.len(),
+            "Starting COPY batch write from DatabaseEvents"
+        );
+
+        // Start COPY
+        let sink = client
+            .copy_in(&copy_cmd)
+            .await
+            .context("Failed to start COPY")?;
+
+        let mut pin_sink = std::pin::pin!(sink);
+
+        // Create writer and encode rows
+        let mut writer = CopyBinaryWriter::new(info.column_types.clone());
+
+        let mut bytes_written = 0u64;
+        for event in &events {
+            if let Some(ref db_row) = event.new_row {
+                // Convert DbRow to Row for the writer
+                let row = self.db_row_to_row(db_row, &info.column_types)?;
+                bytes_written += writer.write_row(&row)? as u64;
+
+                // Flush periodically
+                if writer.should_flush() {
+                    let data = writer.take_bytes();
+                    pin_sink.send(data).await.context("Failed to send COPY data")?;
+                }
+            }
+        }
+
+        // Send remaining data with trailer
+        let final_data = writer.finish();
+        if !final_data.is_empty() {
+            pin_sink.send(final_data).await.context("Failed to send final COPY data")?;
+        }
+
+        // Close COPY stream
+        let rows_written = pin_sink.finish().await.context("Failed to finish COPY")?;
+
+        debug!(
+            table = %table,
+            rows = rows_written,
+            bytes = bytes_written,
+            "Completed COPY batch write from DatabaseEvents"
+        );
+
+        Ok(WriteResult::success(rows_written, bytes_written))
+    }
+
+    /// Apply INSERT from a DatabaseEvent.
+    async fn apply_db_insert(&self, event: &DatabaseEvent) -> Result<()> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let db_row = event
+            .new_row
+            .as_ref()
+            .ok_or_else(|| anyhow!("INSERT event missing new_row"))?;
+
+        let table = TableRef::new(&event.schema, &event.table);
+        let info = self.get_cached_info(&table)?;
+
+        // Build INSERT statement
+        let columns: Vec<String> = event.columns.iter().map(|c| quote_ident(c)).collect();
+        let placeholders: Vec<String> = (1..=columns.len())
+            .map(|i| format!("${}", i))
+            .collect();
+
+        let sql = format!(
+            "INSERT INTO {}.{} ({}) VALUES ({})",
+            quote_ident(&event.schema),
+            quote_ident(&event.table),
+            columns.join(", "),
+            placeholders.join(", ")
+        );
+
+        // Convert ColumnValues to parameters
+        let params = self.db_row_to_params(db_row, &info.column_types)?;
+        let param_refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
+
+        client
+            .execute(&sql, &param_refs)
+            .await
+            .context("Failed to execute INSERT")?;
+
+        trace!(table = %table, "Applied INSERT from DatabaseEvent");
+        Ok(())
+    }
+
+    /// Apply UPDATE from a DatabaseEvent.
+    async fn apply_db_update(&self, event: &DatabaseEvent) -> Result<()> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let new_row = event
+            .new_row
+            .as_ref()
+            .ok_or_else(|| anyhow!("UPDATE event missing new_row"))?;
+        let old_row = event
+            .old_row
+            .as_ref()
+            .ok_or_else(|| anyhow!("UPDATE event missing old_row"))?;
+
+        let table = TableRef::new(&event.schema, &event.table);
+        let info = self.get_cached_info(&table)?;
+
+        // SET clause: all columns
+        let set_clauses: Vec<String> = event
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{} = ${}", quote_ident(col), i + 1))
+            .collect();
+
+        // WHERE clause: primary key columns from old_row
+        let base_idx = event.columns.len();
+        let where_clauses: Vec<String> = info
+            .primary_key
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{} = ${}", quote_ident(col), base_idx + i + 1))
+            .collect();
+
+        if where_clauses.is_empty() {
+            return Err(anyhow!("Cannot apply UPDATE without primary key"));
+        }
+
+        let sql = format!(
+            "UPDATE {}.{} SET {} WHERE {}",
+            quote_ident(&event.schema),
+            quote_ident(&event.table),
+            set_clauses.join(", "),
+            where_clauses.join(" AND ")
+        );
+
+        // Build parameters: new values + old PK values
+        let mut params = self.db_row_to_params(new_row, &info.column_types)?;
+
+        // Add old PK values
+        for pk_col in &info.primary_key {
+            if let Some(idx) = event.columns.iter().position(|c| c == pk_col) {
+                let type_oid = info.column_types.get(idx).copied().unwrap_or(oid::TEXT);
+                let pk_param = self.column_value_to_sql(&old_row.values[idx], type_oid)?;
+                params.push(pk_param);
+            } else {
+                return Err(anyhow!("Primary key column {} not found in event", pk_col));
+            }
+        }
+
+        let param_refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
+
+        client
+            .execute(&sql, &param_refs)
+            .await
+            .context("Failed to execute UPDATE")?;
+
+        trace!(table = %table, "Applied UPDATE from DatabaseEvent");
+        Ok(())
+    }
+
+    /// Apply DELETE from a DatabaseEvent.
+    async fn apply_db_delete(&self, event: &DatabaseEvent) -> Result<()> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let old_row = event
+            .old_row
+            .as_ref()
+            .ok_or_else(|| anyhow!("DELETE event missing old_row"))?;
+
+        let table = TableRef::new(&event.schema, &event.table);
+        let info = self.get_cached_info(&table)?;
+
+        // WHERE clause: primary key columns
+        let where_clauses: Vec<String> = info
+            .primary_key
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{} = ${}", quote_ident(col), i + 1))
+            .collect();
+
+        if where_clauses.is_empty() {
+            return Err(anyhow!("Cannot apply DELETE without primary key"));
+        }
+
+        let sql = format!(
+            "DELETE FROM {}.{} WHERE {}",
+            quote_ident(&event.schema),
+            quote_ident(&event.table),
+            where_clauses.join(" AND ")
+        );
+
+        // Build parameters: old PK values
+        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+        for pk_col in &info.primary_key {
+            if let Some(idx) = event.columns.iter().position(|c| c == pk_col) {
+                let type_oid = info.column_types.get(idx).copied().unwrap_or(oid::TEXT);
+                let pk_param = self.column_value_to_sql(&old_row.values[idx], type_oid)?;
+                params.push(pk_param);
+            } else {
+                return Err(anyhow!("Primary key column {} not found in event", pk_col));
+            }
+        }
+
+        let param_refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| &**p as &(dyn ToSql + Sync)).collect();
+
+        client
+            .execute(&sql, &param_refs)
+            .await
+            .context("Failed to execute DELETE")?;
+
+        trace!(table = %table, "Applied DELETE from DatabaseEvent");
+        Ok(())
+    }
+
+    /// Apply TRUNCATE from a DatabaseEvent.
+    async fn apply_db_truncate(&self, event: &DatabaseEvent) -> Result<()> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let sql = format!(
+            "TRUNCATE {}.{}",
+            quote_ident(&event.schema),
+            quote_ident(&event.table)
+        );
+
+        client
+            .execute(&sql, &[])
+            .await
+            .context("Failed to execute TRUNCATE")?;
+
+        debug!(schema = %event.schema, table = %event.table, "Applied TRUNCATE");
+        Ok(())
+    }
+
+    /// Convert DbRow (with ColumnValues) to Row (with Values).
+    fn db_row_to_row(&self, db_row: &DbRow, type_oids: &[u32]) -> Result<Row> {
+        let mut values = Vec::with_capacity(db_row.values.len());
+
+        for (i, cv) in db_row.values.iter().enumerate() {
+            let type_oid = type_oids.get(i).copied().unwrap_or(oid::TEXT);
+            let value = self.column_value_to_value(cv, type_oid)?;
+            values.push(value);
+        }
+
+        Ok(Row::new(values))
+    }
+
+    /// Convert DbRow to SQL parameters.
+    fn db_row_to_params(
+        &self,
+        db_row: &DbRow,
+        type_oids: &[u32],
+    ) -> Result<Vec<Box<dyn ToSql + Sync + Send>>> {
+        let mut params = Vec::with_capacity(db_row.values.len());
+
+        for (i, cv) in db_row.values.iter().enumerate() {
+            let type_oid = type_oids.get(i).copied().unwrap_or(oid::TEXT);
+            let param = self.column_value_to_sql(cv, type_oid)?;
+            params.push(param);
+        }
+
+        Ok(params)
+    }
+
+    /// Convert ColumnValue to Value by decoding the binary data.
+    fn column_value_to_value(&self, cv: &ColumnValue, type_oid: u32) -> Result<Value> {
+        if cv.is_null() {
+            return Ok(Value::Null);
+        }
+
+        if let Some(ref bytes) = cv.data {
+            decode_pg_binary(bytes, type_oid)
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
+    /// Convert ColumnValue to a boxed ToSql parameter.
+    fn column_value_to_sql(
+        &self,
+        cv: &ColumnValue,
+        type_oid: u32,
+    ) -> Result<Box<dyn ToSql + Sync + Send>> {
+        let value = self.column_value_to_value(cv, type_oid)?;
+        self.value_to_sql_box(&value, type_oid, "")
     }
 }
 

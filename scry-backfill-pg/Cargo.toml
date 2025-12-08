@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 scry-backfill-core = { path = "../scry-backfill-core" }
+scry-protocol = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }

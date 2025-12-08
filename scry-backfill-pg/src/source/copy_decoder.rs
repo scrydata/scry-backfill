@@ -20,12 +20,14 @@
 //!   - 2 bytes: -1 (indicating end of data)
 //! ```
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use bytes::{Buf, BytesMut};
-use scry_backfill_core::protocol::{Row, Value};
+use scry_protocol::database_event::{
+    ColumnValue, DatabaseEvent, DatabaseEventBuilder, OperationType, Row as DbRow, TypeTag,
+};
 use tracing::{debug, trace, warn};
 
-use crate::types::decode_pg_binary;
+use crate::types::oid;
 
 /// COPY binary format signature
 const COPY_SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
@@ -43,14 +45,88 @@ enum DecoderState {
     Done,
 }
 
-/// COPY binary format decoder for streaming row decoding
+/// Column metadata for the COPY decoder.
+#[derive(Debug, Clone)]
+pub struct CopyColumnMeta {
+    /// Column name
+    pub name: String,
+    /// PostgreSQL type OID
+    pub type_oid: u32,
+    /// TypeTag for fast dispatch
+    pub type_tag: TypeTag,
+}
+
+/// Table context for producing DatabaseEvents.
+#[derive(Debug, Clone)]
+pub struct CopyTableContext {
+    /// Schema name
+    pub schema: String,
+    /// Table name
+    pub table: String,
+    /// Column metadata
+    pub columns: Vec<CopyColumnMeta>,
+    /// LSN position for the snapshot
+    pub position: u64,
+    /// Transaction ID (optional)
+    pub transaction_id: u64,
+}
+
+impl CopyTableContext {
+    /// Create a new table context.
+    pub fn new(schema: impl Into<String>, table: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            table: table.into(),
+            columns: Vec::new(),
+            position: 0,
+            transaction_id: 0,
+        }
+    }
+
+    /// Add a column to the context.
+    pub fn add_column(&mut self, name: impl Into<String>, type_oid: u32) {
+        let type_tag = oid::to_type_tag(type_oid);
+        self.columns.push(CopyColumnMeta {
+            name: name.into(),
+            type_oid,
+            type_tag,
+        });
+    }
+
+    /// Set the replication position (LSN).
+    pub fn with_position(mut self, position: u64) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Set the transaction ID.
+    pub fn with_transaction_id(mut self, xid: u64) -> Self {
+        self.transaction_id = xid;
+        self
+    }
+
+    /// Get column names.
+    pub fn column_names(&self) -> Vec<String> {
+        self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// Get column type OIDs.
+    pub fn column_type_oids(&self) -> Vec<u32> {
+        self.columns.iter().map(|c| c.type_oid).collect()
+    }
+}
+
+/// COPY binary format decoder that emits DatabaseEvents with preserved binary data.
+///
+/// This decoder preserves raw PostgreSQL binary format bytes in `ColumnValue.data`
+/// for zero-copy efficiency on the high-throughput COPY path.
 pub struct CopyBinaryDecoder {
     /// Internal buffer for accumulated data
     buffer: BytesMut,
     /// Current decoder state
     state: DecoderState,
-    /// Column type OIDs (from table metadata)
-    column_types: Vec<u32>,
+    /// Table context for producing events
+    context: CopyTableContext,
     /// Number of rows decoded
     rows_decoded: u64,
     /// Total bytes processed
@@ -58,21 +134,35 @@ pub struct CopyBinaryDecoder {
 }
 
 impl CopyBinaryDecoder {
-    /// Create a new decoder with the given column type OIDs.
+    /// Create a new decoder with the given table context.
     ///
-    /// The type OIDs should be in the same order as the columns in the COPY output.
-    pub fn new(column_types: Vec<u32>) -> Self {
+    /// The context provides schema, table name, and column metadata needed
+    /// to produce DatabaseEvents.
+    pub fn new(context: CopyTableContext) -> Self {
         debug!(
-            num_columns = column_types.len(),
+            schema = %context.schema,
+            table = %context.table,
+            num_columns = context.columns.len(),
             "Created CopyBinaryDecoder"
         );
         Self {
             buffer: BytesMut::with_capacity(64 * 1024), // 64KB initial buffer
             state: DecoderState::WaitingForHeader,
-            column_types,
+            context,
             rows_decoded: 0,
             bytes_processed: 0,
         }
+    }
+
+    /// Create a new decoder from column type OIDs (for backward compatibility).
+    ///
+    /// Column names will be generated as "col_0", "col_1", etc.
+    pub fn from_type_oids(schema: &str, table: &str, type_oids: Vec<u32>) -> Self {
+        let mut context = CopyTableContext::new(schema, table);
+        for (i, type_oid) in type_oids.iter().enumerate() {
+            context.add_column(format!("col_{}", i), *type_oid);
+        }
+        Self::new(context)
     }
 
     /// Feed data from the COPY stream into the decoder.
@@ -81,13 +171,13 @@ impl CopyBinaryDecoder {
         self.bytes_processed += data.len() as u64;
     }
 
-    /// Try to decode the next row.
+    /// Try to decode the next row as a DatabaseEvent.
     ///
     /// Returns:
-    /// - `Ok(Some(row))` if a complete row was decoded
+    /// - `Ok(Some(event))` if a complete row was decoded
     /// - `Ok(None)` if more data is needed or end of data was reached
     /// - `Err(e)` if there was a decode error
-    pub fn decode_row(&mut self) -> Result<Option<Row>> {
+    pub fn decode_event(&mut self) -> Result<Option<DatabaseEvent>> {
         loop {
             match self.state {
                 DecoderState::WaitingForHeader => {
@@ -105,7 +195,7 @@ impl CopyBinaryDecoder {
                     debug!("Header extension read, ready for tuples");
                 }
                 DecoderState::ReadingTuples => {
-                    return self.try_decode_tuple();
+                    return self.try_decode_tuple_as_event();
                 }
                 DecoderState::Done => {
                     return Ok(None);
@@ -127,6 +217,16 @@ impl CopyBinaryDecoder {
     /// Get the total bytes processed so far.
     pub fn bytes_processed(&self) -> u64 {
         self.bytes_processed
+    }
+
+    /// Get the table context.
+    pub fn context(&self) -> &CopyTableContext {
+        &self.context
+    }
+
+    /// Update the position (LSN) for subsequent events.
+    pub fn set_position(&mut self, position: u64) {
+        self.context.position = position;
     }
 
     /// Try to parse the COPY header.
@@ -177,10 +277,10 @@ impl CopyBinaryDecoder {
         Ok(true)
     }
 
-    /// Try to decode a single tuple (row).
+    /// Try to decode a single tuple (row) as a DatabaseEvent with raw binary data.
     ///
-    /// Returns Ok(Some(row)) if successful, Ok(None) if more data needed.
-    fn try_decode_tuple(&mut self) -> Result<Option<Row>> {
+    /// Returns Ok(Some(event)) if successful, Ok(None) if more data needed.
+    fn try_decode_tuple_as_event(&mut self) -> Result<Option<DatabaseEvent>> {
         // Need at least 2 bytes for field count
         if self.buffer.len() < 2 {
             return Ok(None);
@@ -198,17 +298,18 @@ impl CopyBinaryDecoder {
         }
 
         let num_fields = field_count as usize;
+        let num_columns = self.context.columns.len();
 
         // Validate field count matches expected columns
-        if num_fields != self.column_types.len() {
+        if num_fields != num_columns {
             // Some PostgreSQL versions may include OID column
-            if num_fields == self.column_types.len() + 1 {
+            if num_fields == num_columns + 1 {
                 warn!("Tuple has extra column (possibly OID), will skip first column");
             } else {
                 return Err(anyhow!(
                     "Column count mismatch: tuple has {} fields, expected {}",
                     num_fields,
-                    self.column_types.len()
+                    num_columns
                 ));
             }
         }
@@ -223,9 +324,9 @@ impl CopyBinaryDecoder {
         // Now we have enough data, consume the field count
         self.buffer.advance(2);
 
-        // Decode each field
-        let mut values = Vec::with_capacity(self.column_types.len());
-        let skip_first = num_fields > self.column_types.len();
+        // Decode each field, preserving raw binary bytes
+        let mut values = Vec::with_capacity(num_columns);
+        let skip_first = num_fields > num_columns;
 
         for i in 0..num_fields {
             let field_len = self.buffer.get_i32();
@@ -233,11 +334,10 @@ impl CopyBinaryDecoder {
             if field_len == -1 {
                 // NULL value
                 if !skip_first || i > 0 {
-                    values.push(Value::Null);
+                    values.push(ColumnValue::null());
                 }
             } else {
                 let field_len = field_len as usize;
-                let field_data = &self.buffer[..field_len];
 
                 if skip_first && i == 0 {
                     // Skip OID column
@@ -246,13 +346,17 @@ impl CopyBinaryDecoder {
                 }
 
                 let type_idx = if skip_first { i - 1 } else { i };
-                let type_oid = self.column_types[type_idx];
+                let col_meta = &self.context.columns[type_idx];
 
-                let value = decode_pg_binary(field_data, type_oid)
-                    .with_context(|| format!("Failed to decode column {} (type OID {})", type_idx, type_oid))?;
-
-                values.push(value);
+                // Preserve raw binary bytes - this is the key for zero-copy!
+                let field_data = self.buffer[..field_len].to_vec();
                 self.buffer.advance(field_len);
+
+                values.push(ColumnValue::from_pg_binary(
+                    col_meta.type_tag,
+                    col_meta.type_oid,
+                    field_data,
+                ));
             }
         }
 
@@ -261,10 +365,22 @@ impl CopyBinaryDecoder {
         trace!(
             row_num = self.rows_decoded,
             num_values = values.len(),
-            "Decoded row"
+            "Decoded row as DatabaseEvent"
         );
 
-        Ok(Some(Row::new(values)))
+        // Build the DatabaseEvent
+        let event = DatabaseEventBuilder::new(
+            OperationType::SnapshotRow,
+            &self.context.schema,
+            &self.context.table,
+        )
+        .position(self.context.position)
+        .transaction_id(self.context.transaction_id)
+        .columns(self.context.column_names())
+        .new_row(DbRow::new(values))
+        .build();
+
+        Ok(Some(event))
     }
 
     /// Calculate the total size of a tuple, or None if more data is needed.
@@ -305,46 +421,58 @@ impl CopyBinaryDecoder {
     }
 }
 
-/// Builder for CopyBinaryDecoder that can derive column types from metadata.
+/// Builder for CopyBinaryDecoder with full table context.
 pub struct CopyBinaryDecoderBuilder {
-    column_types: Vec<u32>,
+    context: CopyTableContext,
 }
 
 impl CopyBinaryDecoderBuilder {
-    /// Create a new builder.
-    pub fn new() -> Self {
+    /// Create a new builder for the given table.
+    pub fn new(schema: impl Into<String>, table: impl Into<String>) -> Self {
         Self {
-            column_types: Vec::new(),
+            context: CopyTableContext::new(schema, table),
         }
     }
 
-    /// Add a column with the specified type OID.
-    pub fn add_column(mut self, type_oid: u32) -> Self {
-        self.column_types.push(type_oid);
+    /// Add a column with name and type OID.
+    pub fn add_column(mut self, name: impl Into<String>, type_oid: u32) -> Self {
+        self.context.add_column(name, type_oid);
         self
     }
 
-    /// Add multiple columns.
-    pub fn add_columns(mut self, type_oids: impl IntoIterator<Item = u32>) -> Self {
-        self.column_types.extend(type_oids);
+    /// Add multiple columns from an iterator of (name, type_oid) pairs.
+    pub fn add_columns<S: Into<String>>(
+        mut self,
+        columns: impl IntoIterator<Item = (S, u32)>,
+    ) -> Self {
+        for (name, type_oid) in columns {
+            self.context.add_column(name, type_oid);
+        }
+        self
+    }
+
+    /// Set the replication position (LSN).
+    pub fn position(mut self, position: u64) -> Self {
+        self.context.position = position;
+        self
+    }
+
+    /// Set the transaction ID.
+    pub fn transaction_id(mut self, xid: u64) -> Self {
+        self.context.transaction_id = xid;
         self
     }
 
     /// Build the decoder.
     pub fn build(self) -> CopyBinaryDecoder {
-        CopyBinaryDecoder::new(self.column_types)
-    }
-}
-
-impl Default for CopyBinaryDecoderBuilder {
-    fn default() -> Self {
-        Self::new()
+        CopyBinaryDecoder::new(self.context)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scry_protocol::database_event::OperationType;
 
     fn make_copy_header() -> Vec<u8> {
         let mut data = Vec::new();
@@ -373,13 +501,19 @@ mod tests {
         (-1i16).to_be_bytes().to_vec()
     }
 
+    fn make_int4_decoder() -> CopyBinaryDecoder {
+        CopyBinaryDecoderBuilder::new("public", "test_table")
+            .add_column("id", oid::INT4)
+            .build()
+    }
+
     #[test]
     fn test_decode_header() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]); // INT4
+        let mut decoder = make_int4_decoder();
         let header = make_copy_header();
 
         decoder.feed(&header);
-        let result = decoder.decode_row().unwrap();
+        let result = decoder.decode_event().unwrap();
 
         assert!(result.is_none()); // No tuple yet, but header should be parsed
         assert_eq!(decoder.state, DecoderState::ReadingTuples);
@@ -387,7 +521,7 @@ mod tests {
 
     #[test]
     fn test_decode_single_int() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]); // INT4
+        let mut decoder = make_int4_decoder();
 
         let mut data = make_copy_header();
         data.extend(make_tuple_i32(42));
@@ -395,19 +529,28 @@ mod tests {
 
         decoder.feed(&data);
 
-        let row = decoder.decode_row().unwrap().unwrap();
+        let event = decoder.decode_event().unwrap().unwrap();
+        assert_eq!(event.operation, OperationType::SnapshotRow);
+        assert_eq!(event.schema, "public");
+        assert_eq!(event.table, "test_table");
+
+        let row = event.new_row.unwrap();
         assert_eq!(row.values.len(), 1);
-        assert_eq!(row.values[0], Value::Int32(42));
+        assert!(!row.values[0].is_null());
+        assert_eq!(row.values[0].type_tag, TypeTag::Int32);
+        assert_eq!(row.values[0].type_oid, oid::INT4);
+        // Verify raw binary data is preserved
+        assert_eq!(row.values[0].as_bytes(), Some(&42i32.to_be_bytes()[..]));
 
         // Should return None after end marker
-        let end = decoder.decode_row().unwrap();
+        let end = decoder.decode_event().unwrap();
         assert!(end.is_none());
         assert!(decoder.is_done());
     }
 
     #[test]
     fn test_decode_null() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]); // INT4
+        let mut decoder = make_int4_decoder();
 
         let mut data = make_copy_header();
         data.extend(make_tuple_null());
@@ -415,14 +558,15 @@ mod tests {
 
         decoder.feed(&data);
 
-        let row = decoder.decode_row().unwrap().unwrap();
+        let event = decoder.decode_event().unwrap().unwrap();
+        let row = event.new_row.unwrap();
         assert_eq!(row.values.len(), 1);
-        assert_eq!(row.values[0], Value::Null);
+        assert!(row.values[0].is_null());
     }
 
     #[test]
     fn test_decode_multiple_rows() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]); // INT4
+        let mut decoder = make_int4_decoder();
 
         let mut data = make_copy_header();
         data.extend(make_tuple_i32(1));
@@ -432,19 +576,22 @@ mod tests {
 
         decoder.feed(&data);
 
-        for expected in [1, 2, 3] {
-            let row = decoder.decode_row().unwrap().unwrap();
-            assert_eq!(row.values[0], Value::Int32(expected));
+        for expected in [1i32, 2, 3] {
+            let event = decoder.decode_event().unwrap().unwrap();
+            let row = event.new_row.unwrap();
+            let bytes = row.values[0].as_bytes().unwrap();
+            let value = i32::from_be_bytes(bytes.try_into().unwrap());
+            assert_eq!(value, expected);
         }
 
-        assert!(decoder.decode_row().unwrap().is_none());
+        assert!(decoder.decode_event().unwrap().is_none());
         assert!(decoder.is_done());
         assert_eq!(decoder.rows_decoded(), 3);
     }
 
     #[test]
     fn test_decode_incremental() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]); // INT4
+        let mut decoder = make_int4_decoder();
 
         let mut data = make_copy_header();
         data.extend(make_tuple_i32(42));
@@ -454,7 +601,7 @@ mod tests {
         for chunk in data.chunks(5) {
             decoder.feed(chunk);
             // Try to decode, may return None if not enough data
-            while decoder.decode_row().ok().flatten().is_some() {}
+            while decoder.decode_event().ok().flatten().is_some() {}
         }
 
         // Should have decoded one row
@@ -464,7 +611,7 @@ mod tests {
 
     #[test]
     fn test_invalid_signature() {
-        let mut decoder = CopyBinaryDecoder::new(vec![23]);
+        let mut decoder = make_int4_decoder();
 
         let mut data = Vec::new();
         data.extend_from_slice(b"NOT_A_COPY_HEADER!");
@@ -472,7 +619,7 @@ mod tests {
         data.extend_from_slice(&0i32.to_be_bytes());
 
         decoder.feed(&data);
-        let result = decoder.decode_row();
+        let result = decoder.decode_event();
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("signature"));
@@ -480,18 +627,26 @@ mod tests {
 
     #[test]
     fn test_builder() {
-        let decoder = CopyBinaryDecoderBuilder::new()
-            .add_column(23)  // INT4
-            .add_column(25)  // TEXT
-            .add_columns([700, 701]) // FLOAT4, FLOAT8
+        let decoder = CopyBinaryDecoderBuilder::new("public", "users")
+            .add_column("id", oid::INT4)
+            .add_column("name", oid::TEXT)
+            .add_columns([("score", oid::FLOAT4), ("rank", oid::FLOAT8)])
+            .position(12345)
+            .transaction_id(100)
             .build();
 
-        assert_eq!(decoder.column_types.len(), 4);
+        assert_eq!(decoder.context.columns.len(), 4);
+        assert_eq!(decoder.context.schema, "public");
+        assert_eq!(decoder.context.table, "users");
+        assert_eq!(decoder.context.position, 12345);
+        assert_eq!(decoder.context.transaction_id, 100);
     }
 
     #[test]
     fn test_decode_text_value() {
-        let mut decoder = CopyBinaryDecoder::new(vec![25]); // TEXT
+        let mut decoder = CopyBinaryDecoderBuilder::new("public", "test")
+            .add_column("name", oid::TEXT)
+            .build();
 
         let mut data = make_copy_header();
         // Add tuple with text "hello"
@@ -502,15 +657,19 @@ mod tests {
 
         decoder.feed(&data);
 
-        let row = decoder.decode_row().unwrap().unwrap();
-        assert_eq!(row.values[0], Value::Text("hello".to_string()));
+        let event = decoder.decode_event().unwrap().unwrap();
+        let row = event.new_row.unwrap();
+        assert_eq!(row.values[0].type_tag, TypeTag::Text);
+        assert_eq!(row.values[0].as_bytes(), Some(b"hello".as_slice()));
     }
 
     #[test]
     fn test_decode_multi_column_row() {
-        use crate::types::oid;
-
-        let mut decoder = CopyBinaryDecoder::new(vec![oid::INT4, oid::TEXT, oid::BOOL]);
+        let mut decoder = CopyBinaryDecoderBuilder::new("public", "users")
+            .add_column("id", oid::INT4)
+            .add_column("name", oid::TEXT)
+            .add_column("active", oid::BOOL)
+            .build();
 
         let mut data = make_copy_header();
 
@@ -533,10 +692,35 @@ mod tests {
 
         decoder.feed(&data);
 
-        let row = decoder.decode_row().unwrap().unwrap();
+        let event = decoder.decode_event().unwrap().unwrap();
+        assert_eq!(event.columns, vec!["id", "name", "active"]);
+
+        let row = event.new_row.unwrap();
         assert_eq!(row.values.len(), 3);
-        assert_eq!(row.values[0], Value::Int32(42));
-        assert_eq!(row.values[1], Value::Text("test".to_string()));
-        assert_eq!(row.values[2], Value::Bool(true));
+
+        // Check raw binary is preserved
+        assert_eq!(row.values[0].type_tag, TypeTag::Int32);
+        assert_eq!(row.values[0].as_bytes(), Some(&42i32.to_be_bytes()[..]));
+
+        assert_eq!(row.values[1].type_tag, TypeTag::Text);
+        assert_eq!(row.values[1].as_bytes(), Some(b"test".as_slice()));
+
+        assert_eq!(row.values[2].type_tag, TypeTag::Bool);
+        assert_eq!(row.values[2].as_bytes(), Some(&[1u8][..]));
+    }
+
+    #[test]
+    fn test_from_type_oids() {
+        let decoder = CopyBinaryDecoder::from_type_oids(
+            "myschema",
+            "mytable",
+            vec![oid::INT4, oid::TEXT],
+        );
+
+        assert_eq!(decoder.context.schema, "myschema");
+        assert_eq!(decoder.context.table, "mytable");
+        assert_eq!(decoder.context.columns.len(), 2);
+        assert_eq!(decoder.context.columns[0].name, "col_0");
+        assert_eq!(decoder.context.columns[1].name, "col_1");
     }
 }

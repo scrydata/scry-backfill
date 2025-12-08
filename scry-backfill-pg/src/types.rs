@@ -161,6 +161,133 @@ pub mod oid {
             _ => None,
         }
     }
+
+    /// Convert a PostgreSQL type OID to a TypeTag for the unified event format.
+    ///
+    /// This enables fast dispatch without parsing the full OID, while preserving
+    /// the OID for precise type handling.
+    pub fn to_type_tag(type_oid: u32) -> scry_protocol::database_event::TypeTag {
+        use scry_protocol::database_event::TypeTag;
+
+        match type_oid {
+            // Basic types
+            BOOL => TypeTag::Bool,
+            INT2 => TypeTag::Int16,
+            INT4 | OID => TypeTag::Int32,
+            INT8 => TypeTag::Int64,
+            FLOAT4 => TypeTag::Float32,
+            FLOAT8 => TypeTag::Float64,
+            TEXT | VARCHAR | BPCHAR | CHAR | NAME => TypeTag::Text,
+            BYTEA => TypeTag::Bytea,
+
+            // JSON types
+            JSON => TypeTag::Json,
+            JSONB => TypeTag::Jsonb,
+
+            // Other common types
+            UUID => TypeTag::Uuid,
+            TIMESTAMP => TypeTag::Timestamp,
+            TIMESTAMPTZ => TypeTag::TimestampTz,
+            DATE => TypeTag::Date,
+            TIME => TypeTag::Time,
+            TIMETZ => TypeTag::TimeTz,
+            INTERVAL => TypeTag::Interval,
+            NUMERIC => TypeTag::Numeric,
+
+            // Bit types
+            BIT => TypeTag::Bit,
+            VARBIT => TypeTag::Varbit,
+
+            // Geometric types
+            POINT => TypeTag::Point,
+            LINE => TypeTag::Line,
+            LSEG => TypeTag::Lseg,
+            BOX => TypeTag::Box,
+            PATH => TypeTag::Path,
+            POLYGON => TypeTag::Polygon,
+            CIRCLE => TypeTag::Circle,
+
+            // Network types
+            INET => TypeTag::Inet,
+            CIDR => TypeTag::Cidr,
+            MACADDR => TypeTag::MacAddr,
+            MACADDR8 => TypeTag::MacAddr8,
+
+            // Range types
+            INT4RANGE => TypeTag::Int4Range,
+            INT8RANGE => TypeTag::Int8Range,
+            NUMRANGE => TypeTag::NumRange,
+            TSRANGE => TypeTag::TsRange,
+            TSTZRANGE => TypeTag::TsTzRange,
+            DATERANGE => TypeTag::DateRange,
+
+            // Money
+            MONEY => TypeTag::Money,
+
+            // XML
+            XML => TypeTag::Xml,
+
+            // Array types
+            _ if is_array(type_oid) => TypeTag::Array,
+
+            // Unknown/custom types
+            _ => TypeTag::Custom,
+        }
+    }
+
+    /// Convert a TypeTag back to a representative PostgreSQL type OID.
+    ///
+    /// Note: This returns a canonical OID for each tag. For types with multiple
+    /// OIDs (e.g., TEXT/VARCHAR/BPCHAR all map to TypeTag::Text), this returns
+    /// the most common one (TEXT=25).
+    pub fn from_type_tag(tag: scry_protocol::database_event::TypeTag) -> u32 {
+        use scry_protocol::database_event::TypeTag;
+
+        match tag {
+            TypeTag::Null => 0, // Special case
+            TypeTag::Bool => BOOL,
+            TypeTag::Int16 => INT2,
+            TypeTag::Int32 => INT4,
+            TypeTag::Int64 => INT8,
+            TypeTag::Float32 => FLOAT4,
+            TypeTag::Float64 => FLOAT8,
+            TypeTag::Text => TEXT,
+            TypeTag::Bytea => BYTEA,
+            TypeTag::Json => JSON,
+            TypeTag::Jsonb => JSONB,
+            TypeTag::Uuid => UUID,
+            TypeTag::Timestamp => TIMESTAMP,
+            TypeTag::TimestampTz => TIMESTAMPTZ,
+            TypeTag::Date => DATE,
+            TypeTag::Time => TIME,
+            TypeTag::TimeTz => TIMETZ,
+            TypeTag::Interval => INTERVAL,
+            TypeTag::Numeric => NUMERIC,
+            TypeTag::Bit => BIT,
+            TypeTag::Varbit => VARBIT,
+            TypeTag::Point => POINT,
+            TypeTag::Line => LINE,
+            TypeTag::Lseg => LSEG,
+            TypeTag::Box => BOX,
+            TypeTag::Path => PATH,
+            TypeTag::Polygon => POLYGON,
+            TypeTag::Circle => CIRCLE,
+            TypeTag::Inet => INET,
+            TypeTag::Cidr => CIDR,
+            TypeTag::MacAddr => MACADDR,
+            TypeTag::MacAddr8 => MACADDR8,
+            TypeTag::Int4Range => INT4RANGE,
+            TypeTag::Int8Range => INT8RANGE,
+            TypeTag::NumRange => NUMRANGE,
+            TypeTag::TsRange => TSRANGE,
+            TypeTag::TsTzRange => TSTZRANGE,
+            TypeTag::DateRange => DATERANGE,
+            TypeTag::Money => MONEY,
+            TypeTag::Xml => XML,
+            TypeTag::Array => TEXT_ARRAY, // Default to text array, caller should use actual OID
+            TypeTag::Custom => 0,         // Custom types need actual OID from metadata
+        }
+    }
 }
 
 /// PostgreSQL epoch offset: microseconds from Unix epoch (1970-01-01) to

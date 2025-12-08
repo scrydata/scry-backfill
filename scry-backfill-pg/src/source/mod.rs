@@ -13,15 +13,20 @@ use scry_backfill_core::protocol::{
     ChangeStream, ColumnMetadata, ReplicationPosition, Row, RowStream,
     SourceConnector, TableMetadata, TableRef,
 };
+use scry_protocol::database_event::DatabaseEvent;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_postgres::{Client, NoTls};
 use tracing::{debug, info, warn};
 
-use copy_decoder::CopyBinaryDecoder;
+use copy_decoder::{CopyBinaryDecoder, CopyTableContext};
 use replication::ReplicationStream;
 
 use crate::types::quote_ident;
+
+/// Stream of DatabaseEvents for unified event handling.
+pub type DatabaseEventStream = Pin<Box<dyn Stream<Item = Result<DatabaseEvent>> + Send>>;
 
 /// PostgreSQL source connector.
 pub struct PostgresSourceConnector {
@@ -78,6 +83,100 @@ impl PostgresSourceConnector {
 
         let oids: Vec<u32> = rows.iter().map(|row| row.get::<_, u32>(0)).collect();
         Ok(oids)
+    }
+
+    /// Build a CopyTableContext with column names and type OIDs for a table.
+    pub async fn build_copy_context(&self, table: &TableRef) -> Result<CopyTableContext> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT a.attname, a.atttypid
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND c.relname = $2
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                ORDER BY a.attnum
+                "#,
+                &[&table.schema, &table.name],
+            )
+            .await
+            .context("Failed to get column metadata")?;
+
+        let mut context = CopyTableContext::new(&table.schema, &table.name);
+        for row in rows {
+            let name: String = row.get(0);
+            let type_oid: u32 = row.get(1);
+            context.add_column(name, type_oid);
+        }
+
+        Ok(context)
+    }
+
+    /// Snapshot a table as a stream of DatabaseEvents.
+    ///
+    /// This is the preferred method for new code, returning DatabaseEvents
+    /// with preserved PostgreSQL binary format for zero-copy efficiency.
+    pub async fn snapshot_table_events(&self, table: &TableRef) -> Result<DatabaseEventStream> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        // Build context with column names and type OIDs
+        let context = self.build_copy_context(table).await?;
+
+        info!(
+            table = %table,
+            columns = context.columns.len(),
+            "Starting table snapshot (DatabaseEvent mode)"
+        );
+
+        // Use exported snapshot if available for consistency
+        if let Some(ref snapshot) = self.exported_snapshot {
+            debug!(snapshot = %snapshot, "Using exported snapshot for consistency");
+            client
+                .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+                .await
+                .context("Failed to begin snapshot transaction")?;
+            client
+                .execute(&format!("SET TRANSACTION SNAPSHOT '{}'", snapshot), &[])
+                .await
+                .context("Failed to set transaction snapshot")?;
+        } else {
+            // Use serializable read-only transaction for point-in-time consistency
+            client
+                .execute(
+                    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+                    &[],
+                )
+                .await
+                .context("Failed to begin snapshot transaction")?;
+        }
+
+        // Execute COPY with binary format
+        let copy_query = format!(
+            "COPY {}.{} TO STDOUT WITH (FORMAT binary)",
+            quote_ident(&table.schema),
+            quote_ident(&table.name)
+        );
+
+        let copy_stream = client
+            .copy_out(&copy_query)
+            .await
+            .context("Failed to start COPY")?;
+
+        // Create the event stream
+        let stream = create_copy_event_stream(copy_stream, context, self.client.clone());
+
+        Ok(Box::pin(stream))
     }
 
     /// Set the exported snapshot name for consistent reads.
@@ -272,12 +371,12 @@ impl SourceConnector for PostgresSourceConnector {
             .as_ref()
             .ok_or_else(|| anyhow!("Not connected"))?;
 
-        // Get column type OIDs for decoding
-        let type_oids = self.get_column_type_oids(table).await?;
+        // Build context with column names and type OIDs
+        let context = self.build_copy_context(table).await?;
 
         info!(
             table = %table,
-            columns = type_oids.len(),
+            columns = context.columns.len(),
             "Starting table snapshot"
         );
 
@@ -315,8 +414,8 @@ impl SourceConnector for PostgresSourceConnector {
             .await
             .context("Failed to start COPY")?;
 
-        // Create the row stream
-        let stream = create_copy_row_stream(copy_stream, type_oids, self.client.clone());
+        // Create the row stream (with backward compatibility conversion)
+        let stream = create_copy_row_stream(copy_stream, context, self.client.clone());
 
         Ok(Box::pin(stream))
     }
@@ -444,13 +543,19 @@ impl SourceConnector for PostgresSourceConnector {
 }
 
 /// Create a stream of Rows from a COPY binary stream.
+///
+/// Note: This function converts DatabaseEvents back to the core Row type
+/// for backward compatibility. New code should use `create_copy_event_stream`.
 fn create_copy_row_stream(
     copy_stream: tokio_postgres::CopyOutStream,
-    type_oids: Vec<u32>,
+    context: CopyTableContext,
     client: Arc<RwLock<Option<Client>>>,
 ) -> impl Stream<Item = Result<Row>> {
+    use crate::types::decode_pg_binary;
+    use scry_backfill_core::protocol::Value;
+
     try_stream! {
-        let mut decoder = CopyBinaryDecoder::new(type_oids);
+        let mut decoder = CopyBinaryDecoder::new(context);
 
         use futures::StreamExt;
         tokio::pin!(copy_stream);
@@ -458,15 +563,39 @@ fn create_copy_row_stream(
             let chunk = chunk.context("Error reading COPY data")?;
             decoder.feed(&chunk);
 
-            // Yield all complete rows
-            while let Some(row) = decoder.decode_row()? {
-                yield row;
+            // Yield all complete rows (converted from DatabaseEvent)
+            while let Some(event) = decoder.decode_event()? {
+                if let Some(db_row) = event.new_row {
+                    // Convert ColumnValue back to Value for backward compatibility
+                    let values: Vec<Value> = db_row.values.into_iter().map(|cv| {
+                        if cv.is_null() {
+                            Value::Null
+                        } else if let Some(bytes) = cv.data {
+                            // Decode the binary data back to Value
+                            decode_pg_binary(&bytes, cv.type_oid).unwrap_or(Value::Bytes(bytes))
+                        } else {
+                            Value::Null
+                        }
+                    }).collect();
+                    yield Row::new(values);
+                }
             }
         }
 
         // Check for any remaining data
-        while let Some(row) = decoder.decode_row()? {
-            yield row;
+        while let Some(event) = decoder.decode_event()? {
+            if let Some(db_row) = event.new_row {
+                let values: Vec<Value> = db_row.values.into_iter().map(|cv| {
+                    if cv.is_null() {
+                        Value::Null
+                    } else if let Some(bytes) = cv.data {
+                        decode_pg_binary(&bytes, cv.type_oid).unwrap_or(Value::Bytes(bytes))
+                    } else {
+                        Value::Null
+                    }
+                }).collect();
+                yield Row::new(values);
+            }
         }
 
         // Commit the transaction
@@ -478,6 +607,48 @@ fn create_copy_row_stream(
             rows = decoder.rows_decoded(),
             bytes = decoder.bytes_processed(),
             "Snapshot complete"
+        );
+    }
+}
+
+/// Create a stream of DatabaseEvents from a COPY binary stream.
+///
+/// This is the preferred function for new code, preserving raw PostgreSQL
+/// binary format for zero-copy efficiency.
+fn create_copy_event_stream(
+    copy_stream: tokio_postgres::CopyOutStream,
+    context: CopyTableContext,
+    client: Arc<RwLock<Option<Client>>>,
+) -> impl Stream<Item = Result<DatabaseEvent>> + Send {
+    try_stream! {
+        let mut decoder = CopyBinaryDecoder::new(context);
+
+        use futures::StreamExt;
+        tokio::pin!(copy_stream);
+        while let Some(chunk) = copy_stream.next().await {
+            let chunk = chunk.context("Error reading COPY data")?;
+            decoder.feed(&chunk);
+
+            // Yield all complete events
+            while let Some(event) = decoder.decode_event()? {
+                yield event;
+            }
+        }
+
+        // Check for any remaining data
+        while let Some(event) = decoder.decode_event()? {
+            yield event;
+        }
+
+        // Commit the transaction
+        if let Some(ref client) = *client.read().await {
+            client.execute("COMMIT", &[]).await.context("Failed to commit snapshot transaction")?;
+        }
+
+        debug!(
+            rows = decoder.rows_decoded(),
+            bytes = decoder.bytes_processed(),
+            "Snapshot complete (DatabaseEvent mode)"
         );
     }
 }

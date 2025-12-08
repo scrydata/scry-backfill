@@ -298,7 +298,28 @@ where
 mod tests {
     use super::*;
     use crate::source::copy_decoder::CopyBinaryDecoder;
-    use crate::types::oid;
+    use crate::types::{decode_pg_binary, oid};
+
+    /// Helper to decode a DatabaseEvent back to a Value for comparison in tests.
+    fn event_to_values(event: scry_protocol::database_event::DatabaseEvent) -> Vec<Value> {
+        event
+            .new_row
+            .map(|row| {
+                row.values
+                    .into_iter()
+                    .map(|cv| {
+                        if cv.is_null() {
+                            Value::Null
+                        } else if let Some(bytes) = cv.data {
+                            decode_pg_binary(&bytes, cv.type_oid).unwrap_or(Value::Bytes(bytes))
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
     #[test]
     fn test_write_header() {
@@ -320,14 +341,15 @@ mod tests {
         let data = writer.finish();
 
         // Decode and verify
-        let mut decoder = CopyBinaryDecoder::new(vec![oid::INT4]);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", vec![oid::INT4]);
         decoder.feed(&data);
 
-        let decoded_row = decoder.decode_row().unwrap().unwrap();
-        assert_eq!(decoded_row.values[0], Value::Int32(42));
+        let event = decoder.decode_event().unwrap().unwrap();
+        let values = event_to_values(event);
+        assert_eq!(values[0], Value::Int32(42));
 
         // Should be done
-        assert!(decoder.decode_row().unwrap().is_none());
+        assert!(decoder.decode_event().unwrap().is_none());
         assert!(decoder.is_done());
     }
 
@@ -340,11 +362,12 @@ mod tests {
 
         let data = writer.finish();
 
-        let mut decoder = CopyBinaryDecoder::new(vec![oid::INT4]);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", vec![oid::INT4]);
         decoder.feed(&data);
 
-        let decoded_row = decoder.decode_row().unwrap().unwrap();
-        assert_eq!(decoded_row.values[0], Value::Null);
+        let event = decoder.decode_event().unwrap().unwrap();
+        let values = event_to_values(event);
+        assert_eq!(values[0], Value::Null);
     }
 
     #[test]
@@ -360,12 +383,13 @@ mod tests {
         let data = writer.finish();
         assert_eq!(rows, 5);
 
-        let mut decoder = CopyBinaryDecoder::new(vec![oid::INT4]);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", vec![oid::INT4]);
         decoder.feed(&data);
 
         for expected in 1..=5 {
-            let row = decoder.decode_row().unwrap().unwrap();
-            assert_eq!(row.values[0], Value::Int32(expected));
+            let event = decoder.decode_event().unwrap().unwrap();
+            let values = event_to_values(event);
+            assert_eq!(values[0], Value::Int32(expected));
         }
     }
 
@@ -383,13 +407,14 @@ mod tests {
 
         let data = writer.finish();
 
-        let mut decoder = CopyBinaryDecoder::new(types);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", types);
         decoder.feed(&data);
 
-        let decoded_row = decoder.decode_row().unwrap().unwrap();
-        assert_eq!(decoded_row.values[0], Value::Int32(42));
-        assert_eq!(decoded_row.values[1], Value::Text("hello".to_string()));
-        assert_eq!(decoded_row.values[2], Value::Bool(true));
+        let event = decoder.decode_event().unwrap().unwrap();
+        let values = event_to_values(event);
+        assert_eq!(values[0], Value::Int32(42));
+        assert_eq!(values[1], Value::Text("hello".to_string()));
+        assert_eq!(values[2], Value::Bool(true));
     }
 
     #[test]
@@ -432,12 +457,13 @@ mod tests {
         assert_eq!(row_count, 3);
 
         // Verify we can decode all rows
-        let mut decoder = CopyBinaryDecoder::new(types);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", types);
         decoder.feed(&collected_data);
 
         for expected in 1..=3 {
-            let row = decoder.decode_row().unwrap().unwrap();
-            assert_eq!(row.values[0], Value::Int32(expected));
+            let event = decoder.decode_event().unwrap().unwrap();
+            let values = event_to_values(event);
+            assert_eq!(values[0], Value::Int32(expected));
         }
     }
 
@@ -469,11 +495,12 @@ mod tests {
         writer.write_row(&row).unwrap();
         let data = writer.finish();
 
-        let mut decoder = CopyBinaryDecoder::new(types);
+        let mut decoder = CopyBinaryDecoder::from_type_oids("test", "test", types);
         decoder.feed(&data);
 
-        let decoded = decoder.decode_row().unwrap().unwrap();
-        assert_eq!(decoded.values, row.values);
+        let event = decoder.decode_event().unwrap().unwrap();
+        let values = event_to_values(event);
+        assert_eq!(values, row.values);
     }
 
     #[test]

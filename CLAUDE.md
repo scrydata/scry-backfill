@@ -69,6 +69,25 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 - [x] Table filtering (include/exclude lists)
 - [x] Rate limiting integration
 
+### Unified FlatBuffers Event Format (Complete)
+Converting all event sources to use a unified FlatBuffers format for database-agnostic replication.
+
+**Plan**: `C:\Users\xenob\.claude\plans\purring-percolating-wozniak.md`
+
+**Status**:
+- [x] FlatBuffers schema (`../scry-protocol/schema/database_event.fbs`)
+- [x] Build infrastructure (`../scry-protocol/build.rs`, Cargo.toml)
+- [x] Core types (`../scry-protocol/src/database_event/types.rs`)
+- [x] Event builders (`../scry-protocol/src/database_event/builder.rs`)
+- [x] Event serialization/deserialization (`../scry-protocol/src/database_event/reader.rs`)
+- [x] Type tag mapping (`scry-backfill-pg/src/types.rs` - `oid::to_type_tag()`, `oid::from_type_tag()`)
+- [x] COPY decoder emits `DatabaseEvent` (`copy_decoder.rs` - `decode_event()`, `CopyTableContext`)
+- [x] pgoutput decoder emits `DatabaseEvent` (`pgoutput.rs` - `decode_to_database_events()`)
+- [x] Target writer accepts `DatabaseEvent` (`target/mod.rs` - `apply_database_event()`, `write_database_events_batch()`)
+- [x] Orchestrator supports new streams (`main.rs` - `snapshot_table_with_events()`)
+
+**Key Design**: Store PostgreSQL binary format bytes directly in `ColumnValue.data` field for zero-copy COPY path performance. Binary data is preserved end-to-end from source COPY to target COPY without intermediate decode/encode cycles.
+
 ### Remaining Work
 - [ ] Full CDC streaming - Requires COPY BOTH protocol (see Known Limitations)
 - [ ] Event receiver (HTTP/2) - For real-time CDC events from scry proxy

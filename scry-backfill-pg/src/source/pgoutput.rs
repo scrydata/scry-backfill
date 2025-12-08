@@ -23,8 +23,12 @@ use tracing::{debug, trace, warn};
 use scry_backfill_core::protocol::{
     ChangeEvent, ChangeOperation, ReplicationPosition, Row, TableRef, Value,
 };
+use scry_protocol::database_event::{
+    ColumnMeta, ColumnValue, DatabaseEvent, DatabaseEventBuilder, OperationType,
+    RelationMeta, ReplicaIdentity as DbReplicaIdentity, Row as DbRow,
+};
 
-use crate::types::{decode_pg_binary, parse_pg_text};
+use crate::types::{decode_pg_binary, oid, parse_pg_text};
 
 /// pgoutput message types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +531,253 @@ impl PgOutputDecoder {
         Ok(Row::new(values))
     }
 
+    /// Decode a pgoutput message and convert to DatabaseEvent(s).
+    ///
+    /// This method preserves binary column data for zero-copy efficiency.
+    pub fn decode_to_database_events(
+        &mut self,
+        data: &[u8],
+        position: u64,
+    ) -> Result<Vec<DatabaseEvent>> {
+        let msg = self.decode_message(data)?;
+        self.message_to_database_events(msg, position)
+    }
+
+    /// Convert a decoded message to DatabaseEvent(s) with preserved binary data.
+    pub fn message_to_database_events(
+        &mut self,
+        msg: PgOutputMessage,
+        position: u64,
+    ) -> Result<Vec<DatabaseEvent>> {
+        match msg {
+            PgOutputMessage::Begin { xid, timestamp, final_lsn } => {
+                self.current_xid = Some(xid);
+                self.current_timestamp = Some(pg_timestamp_to_system_time(timestamp));
+
+                let event = DatabaseEventBuilder::new(OperationType::Begin, "", "")
+                    .position(final_lsn)
+                    .transaction_id(xid as u64)
+                    .timestamp_us(pg_timestamp_to_micros(timestamp))
+                    .build();
+
+                Ok(vec![event])
+            }
+
+            PgOutputMessage::Commit { end_lsn, timestamp, .. } => {
+                let xid = self.current_xid.take();
+                self.current_timestamp = None;
+
+                let event = DatabaseEventBuilder::new(OperationType::Commit, "", "")
+                    .position(end_lsn)
+                    .transaction_id(xid.map(|x| x as u64).unwrap_or(0))
+                    .timestamp_us(pg_timestamp_to_micros(timestamp))
+                    .build();
+
+                Ok(vec![event])
+            }
+
+            PgOutputMessage::Relation {
+                rel_id,
+                schema,
+                name,
+                replica_identity,
+                columns,
+            } => {
+                // Cache the relation info for later use in DML events
+                self.relations.insert(
+                    rel_id,
+                    RelationInfo {
+                        rel_id,
+                        schema,
+                        name,
+                        replica_identity,
+                        columns,
+                    },
+                );
+
+                // Relation messages don't produce DatabaseEvents - they're metadata only
+                // The relation info is cached and used when decoding Insert/Update/Delete
+                Ok(vec![])
+            }
+
+            PgOutputMessage::Insert { rel_id, new_tuple } => {
+                let rel = self.get_relation(rel_id)?;
+                let new_row = self.tuple_to_db_row(&new_tuple, &rel.columns)?;
+                let columns: Vec<String> = rel.columns.iter().map(|c| c.name.clone()).collect();
+
+                let event = DatabaseEventBuilder::new(
+                    OperationType::Insert,
+                    &rel.schema,
+                    &rel.name,
+                )
+                .position(position)
+                .transaction_id(self.current_xid.map(|x| x as u64).unwrap_or(0))
+                .timestamp_us(self.current_timestamp_us())
+                .columns(columns)
+                .new_row(new_row)
+                .build();
+
+                Ok(vec![event])
+            }
+
+            PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => {
+                let rel = self.get_relation(rel_id)?;
+                let new_row = self.tuple_to_db_row(&new_tuple, &rel.columns)?;
+                let old_row = if let Some(old) = old_tuple {
+                    Some(self.tuple_to_db_row(&old, &rel.columns)?)
+                } else {
+                    None
+                };
+                let columns: Vec<String> = rel.columns.iter().map(|c| c.name.clone()).collect();
+
+                let mut builder = DatabaseEventBuilder::new(
+                    OperationType::Update,
+                    &rel.schema,
+                    &rel.name,
+                )
+                .position(position)
+                .transaction_id(self.current_xid.map(|x| x as u64).unwrap_or(0))
+                .timestamp_us(self.current_timestamp_us())
+                .columns(columns)
+                .new_row(new_row);
+
+                if let Some(old) = old_row {
+                    builder = builder.old_row(old);
+                }
+
+                Ok(vec![builder.build()])
+            }
+
+            PgOutputMessage::Delete { rel_id, old_tuple } => {
+                let rel = self.get_relation(rel_id)?;
+                let old_row = self.tuple_to_db_row(&old_tuple, &rel.columns)?;
+                let columns: Vec<String> = rel.columns.iter().map(|c| c.name.clone()).collect();
+
+                let event = DatabaseEventBuilder::new(
+                    OperationType::Delete,
+                    &rel.schema,
+                    &rel.name,
+                )
+                .position(position)
+                .transaction_id(self.current_xid.map(|x| x as u64).unwrap_or(0))
+                .timestamp_us(self.current_timestamp_us())
+                .columns(columns)
+                .old_row(old_row)
+                .build();
+
+                Ok(vec![event])
+            }
+
+            PgOutputMessage::Truncate { rel_ids, .. } => {
+                let mut events = Vec::new();
+                for rel_id in rel_ids {
+                    if let Ok(rel) = self.get_relation(rel_id) {
+                        let event = DatabaseEventBuilder::new(
+                            OperationType::Truncate,
+                            &rel.schema,
+                            &rel.name,
+                        )
+                        .position(position)
+                        .transaction_id(self.current_xid.map(|x| x as u64).unwrap_or(0))
+                        .timestamp_us(self.current_timestamp_us())
+                        .build();
+                        events.push(event);
+                    }
+                }
+                Ok(events)
+            }
+
+            // Other message types don't produce DatabaseEvents
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// Convert tuple data to a DbRow with preserved binary data.
+    fn tuple_to_db_row(&self, tuple: &TupleData, columns: &[RelationColumn]) -> Result<DbRow> {
+        let mut values = Vec::with_capacity(columns.len());
+
+        for (i, col) in columns.iter().enumerate() {
+            let cv = if i < tuple.columns.len() {
+                match &tuple.columns[i] {
+                    TupleColumn::Null => ColumnValue::null(),
+                    TupleColumn::Unchanged => {
+                        // Mark as unchanged - consumer should handle this
+                        ColumnValue::null() // TODO: Add Unchanged marker to ColumnValue
+                    }
+                    TupleColumn::Text(s) => {
+                        // For text format, parse to Value then encode to binary
+                        let value = parse_pg_text(s, col.type_oid)?;
+                        self.value_to_column_value(&value, col.type_oid)
+                    }
+                    TupleColumn::Binary(data) => {
+                        // Preserve raw binary data - this is the zero-copy path!
+                        let type_tag = oid::to_type_tag(col.type_oid);
+                        ColumnValue::from_pg_binary(type_tag, col.type_oid, data.clone())
+                    }
+                }
+            } else {
+                ColumnValue::null()
+            };
+            values.push(cv);
+        }
+
+        Ok(DbRow::new(values))
+    }
+
+    /// Convert a Value to ColumnValue by encoding to PostgreSQL binary format.
+    fn value_to_column_value(&self, value: &Value, type_oid: u32) -> ColumnValue {
+        use crate::types::encode_pg_binary;
+
+        let type_tag = oid::to_type_tag(type_oid);
+        match encode_pg_binary(value, type_oid) {
+            Ok(Some(bytes)) => ColumnValue::from_pg_binary(type_tag, type_oid, bytes),
+            Ok(None) => ColumnValue::null(), // NULL value
+            Err(_) => ColumnValue::null(),
+        }
+    }
+
+    /// Build RelationMeta from cached relation info.
+    fn build_relation_meta(&self, rel_id: u32) -> Result<RelationMeta> {
+        let rel = self.get_relation(rel_id)?;
+
+        let columns: Vec<ColumnMeta> = rel
+            .columns
+            .iter()
+            .map(|c| ColumnMeta {
+                name: c.name.clone(),
+                type_oid: c.type_oid,
+                type_modifier: c.type_modifier,
+                is_key: c.is_key(),
+            })
+            .collect();
+
+        let replica_identity = match rel.replica_identity {
+            ReplicaIdentity::Default => DbReplicaIdentity::Default,
+            ReplicaIdentity::Nothing => DbReplicaIdentity::Nothing,
+            ReplicaIdentity::Full => DbReplicaIdentity::Full,
+            ReplicaIdentity::Index => DbReplicaIdentity::Index,
+        };
+
+        Ok(RelationMeta {
+            rel_id,
+            schema: rel.schema.clone(),
+            table: rel.name.clone(),
+            columns,
+            replica_identity,
+        })
+    }
+
+    /// Get current timestamp as microseconds since Unix epoch.
+    fn current_timestamp_us(&self) -> u64 {
+        self.current_timestamp
+            .map(|t| {
+                t.duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
     // Decode individual message types
 
     fn decode_begin(&mut self, buf: &mut Bytes) -> Result<PgOutputMessage> {
@@ -902,6 +1153,13 @@ pub fn pg_timestamp_to_system_time(pg_micros: i64) -> SystemTime {
         // Handle dates before Unix epoch (unlikely in practice)
         UNIX_EPOCH - Duration::from_micros((-unix_micros) as u64)
     }
+}
+
+/// Convert PostgreSQL timestamp to Unix microseconds
+pub fn pg_timestamp_to_micros(pg_micros: i64) -> u64 {
+    const PG_EPOCH_OFFSET_MICROS: i64 = 946_684_800_000_000;
+    let unix_micros = pg_micros.saturating_add(PG_EPOCH_OFFSET_MICROS);
+    unix_micros.max(0) as u64
 }
 
 #[cfg(test)]

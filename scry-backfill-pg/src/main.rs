@@ -11,6 +11,7 @@ use scry_backfill_core::protocol::{
 };
 use scry_backfill_core::rate_limiter::RateLimiter;
 use scry_backfill_core::Config;
+use scry_protocol::database_event::DatabaseEvent;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -550,6 +551,112 @@ impl PostgresOrchestrator {
             rows = total_rows,
             bytes = total_bytes,
             "Table snapshot completed"
+        );
+
+        Ok(())
+    }
+
+    /// Snapshot a single table using the new DatabaseEvent stream.
+    ///
+    /// This method uses the unified DatabaseEvent format with preserved
+    /// PostgreSQL binary data for zero-copy efficiency.
+    #[allow(dead_code)]
+    async fn snapshot_table_with_events(&mut self, table: &TableRef) -> Result<()> {
+        info!(table = %table, "Starting table snapshot (DatabaseEvent mode)");
+
+        // Get metadata from source
+        let metadata = self
+            .source
+            .get_table_metadata(table)
+            .await
+            .with_context(|| format!("Failed to get metadata for {}", table))?;
+
+        info!(
+            table = %table,
+            columns = metadata.columns.len(),
+            estimated_rows = metadata.estimated_row_count,
+            "Table metadata retrieved"
+        );
+
+        // Ensure table exists on target
+        self.target
+            .ensure_table(&metadata)
+            .await
+            .with_context(|| format!("Failed to ensure table {} exists", table))?;
+
+        // Start streaming DatabaseEvents
+        let mut event_stream = self
+            .source
+            .snapshot_table_events(table)
+            .await
+            .with_context(|| format!("Failed to start snapshot for {}", table))?;
+
+        // Batch events for efficient writes
+        let mut batch: Vec<DatabaseEvent> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
+        let mut total_rows = 0u64;
+        let mut total_bytes = 0u64;
+        let checkpoint_interval = Duration::from_secs(self.config.backfill.checkpoint_interval_secs);
+        let mut last_checkpoint = Instant::now();
+
+        while let Some(event_result) = event_stream.next().await {
+            let event = event_result.with_context(|| format!("Error reading event from {}", table))?;
+
+            // Estimate event size (rough approximation)
+            let event_bytes = event
+                .new_row
+                .as_ref()
+                .map(|r| r.values.iter().map(|v| v.data.as_ref().map(|d| d.len()).unwrap_or(0)).sum())
+                .unwrap_or(0) as u64;
+
+            // Apply rate limiting
+            self.rate_limiter.acquire(1, event_bytes).await;
+
+            batch.push(event);
+
+            if batch.len() >= SNAPSHOT_BATCH_SIZE {
+                let batch_to_write =
+                    std::mem::replace(&mut batch, Vec::with_capacity(SNAPSHOT_BATCH_SIZE));
+                let result = self.target.write_database_events_batch(table, batch_to_write).await?;
+                total_rows += result.rows_written;
+                total_bytes += result.bytes_written;
+                self.progress.current_table_rows = total_rows;
+
+                // Periodic checkpoint
+                if last_checkpoint.elapsed() >= checkpoint_interval {
+                    debug!(
+                        table = %table,
+                        rows = total_rows,
+                        bytes = total_bytes,
+                        "Snapshot progress (DatabaseEvent mode)"
+                    );
+                    self.save_progress().await?;
+                    last_checkpoint = Instant::now();
+                }
+            }
+
+            // Check for shutdown
+            if *self.shutdown_rx.borrow() {
+                // Write remaining batch before exiting
+                if !batch.is_empty() {
+                    let _ = self.target.write_database_events_batch(table, batch).await;
+                }
+                warn!(table = %table, rows = total_rows, "Shutdown during snapshot");
+                return Ok(());
+            }
+        }
+
+        // Write remaining events
+        if !batch.is_empty() {
+            let result = self.target.write_database_events_batch(table, batch).await?;
+            total_rows += result.rows_written;
+            total_bytes += result.bytes_written;
+        }
+
+        info!(
+            table = %table,
+            rows = total_rows,
+            bytes = total_bytes,
+            "Table snapshot completed (DatabaseEvent mode)"
         );
 
         Ok(())
