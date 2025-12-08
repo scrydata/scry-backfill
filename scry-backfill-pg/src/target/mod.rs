@@ -952,16 +952,17 @@ impl TargetWriter for PostgresTargetWriter {
             .ok_or_else(|| anyhow!("Not connected"))?;
 
         // Store progress in a metadata table
-        let progress_json =
-            serde_json::to_string(progress).context("Failed to serialize progress")?;
+        // Use serde_json::Value for proper JSONB parameter support
+        let progress_json: serde_json::Value =
+            serde_json::to_value(progress).context("Failed to serialize progress")?;
 
         client
             .execute(
                 r#"
                 INSERT INTO _scry_backfill_progress (id, progress_data, updated_at)
-                VALUES (1, $1::jsonb, NOW())
+                VALUES (1, $1, NOW())
                 ON CONFLICT (id) DO UPDATE SET
-                    progress_data = $1::jsonb,
+                    progress_data = $1,
                     updated_at = NOW()
                 "#,
                 &[&progress_json],

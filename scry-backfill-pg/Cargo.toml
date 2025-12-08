@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "PostgreSQL implementation for scry-backfill database replication"
 
+[lib]
+name = "scry_backfill_pg"
+path = "src/lib.rs"
+
 [[bin]]
 name = "scry-backfill-pg"
 path = "src/main.rs"

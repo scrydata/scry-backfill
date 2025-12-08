@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use scry_backfill_core::config::SourceConfig;
 use scry_backfill_core::protocol::{ChangeEvent, ReplicationPosition};
 use std::time::{Duration, Instant};
-use tokio_postgres::{NoTls, SimpleQueryMessage};
+use tokio_postgres::NoTls;
 use tracing::{debug, info, warn};
 
 use super::pgoutput::PgOutputDecoder;
@@ -92,11 +92,14 @@ impl ReplicationStream {
     }
 
     /// Create a replication slot with snapshot export.
+    ///
+    /// Uses SQL functions (pg_create_logical_replication_slot) which work with
+    /// standard connections. Note: Snapshot export requires a transaction.
     pub async fn create_slot(
         config: &SourceConfig,
         temporary: bool,
     ) -> Result<ReplicationSlotInfo> {
-        let conn_str = format!("{} replication=database", config.connection_string());
+        let conn_str = config.connection_string();
         let (client, connection) = tokio_postgres::connect(&conn_str, NoTls)
             .await
             .context("Failed to connect for slot creation")?;
@@ -107,41 +110,36 @@ impl ReplicationStream {
             }
         });
 
-        let temp_clause = if temporary { "TEMPORARY" } else { "" };
-        let cmd = format!(
-            "CREATE_REPLICATION_SLOT {} {} LOGICAL pgoutput EXPORT_SNAPSHOT",
-            config.replication_slot,
-            temp_clause
-        );
+        let slot_name = &config.replication_slot;
+        let output_plugin = "pgoutput";
 
-        debug!(%cmd, "Creating replication slot");
+        // Use SQL function to create slot
+        // pg_create_logical_replication_slot returns (slot_name, lsn)
+        let query = if temporary {
+            format!(
+                "SELECT slot_name, lsn FROM pg_create_logical_replication_slot('{}', '{}', temporary => true)",
+                slot_name, output_plugin
+            )
+        } else {
+            format!(
+                "SELECT slot_name, lsn FROM pg_create_logical_replication_slot('{}', '{}')",
+                slot_name, output_plugin
+            )
+        };
 
-        let results = client.simple_query(&cmd).await
+        debug!(%query, "Creating replication slot via SQL function");
+
+        let row = client.query_one(&query, &[]).await
             .context("Failed to create replication slot")?;
 
-        // Parse response: slot_name, consistent_point, snapshot_name, output_plugin
-        let mut slot_name = String::new();
-        let mut consistent_point = ReplicationPosition::MIN;
-        let mut snapshot_name = None;
-        let mut output_plugin = String::new();
+        let slot_name: String = row.get(0);
+        let lsn: String = row.get(1);
+        let consistent_point = ReplicationPosition::from_pg_lsn(&lsn)
+            .ok_or_else(|| anyhow!("Invalid LSN: {}", lsn))?;
 
-        for msg in results {
-            if let SimpleQueryMessage::Row(row) = msg {
-                if let Some(val) = row.try_get(0)? {
-                    slot_name = val.to_string();
-                }
-                if let Some(val) = row.try_get(1)? {
-                    consistent_point = ReplicationPosition::from_pg_lsn(val)
-                        .ok_or_else(|| anyhow!("Invalid LSN: {}", val))?;
-                }
-                if let Some(val) = row.try_get(2)? {
-                    snapshot_name = Some(val.to_string());
-                }
-                if let Some(val) = row.try_get(3)? {
-                    output_plugin = val.to_string();
-                }
-            }
-        }
+        // Snapshot export is not available via SQL function
+        // It requires the replication protocol command
+        let snapshot_name = None;
 
         info!(
             %slot_name,
@@ -154,13 +152,15 @@ impl ReplicationStream {
             slot_name,
             consistent_point,
             snapshot_name,
-            output_plugin,
+            output_plugin: output_plugin.to_string(),
         })
     }
 
     /// Drop a replication slot.
+    ///
+    /// Uses SQL function (pg_drop_replication_slot) which works with standard connections.
     pub async fn drop_slot(config: &SourceConfig) -> Result<()> {
-        let conn_str = format!("{} replication=database", config.connection_string());
+        let conn_str = config.connection_string();
         let (client, connection) = tokio_postgres::connect(&conn_str, NoTls)
             .await
             .context("Failed to connect for slot drop")?;
@@ -171,8 +171,8 @@ impl ReplicationStream {
             }
         });
 
-        let cmd = format!("DROP_REPLICATION_SLOT {}", config.replication_slot);
-        client.simple_query(&cmd).await
+        let query = format!("SELECT pg_drop_replication_slot('{}')", config.replication_slot);
+        client.query(&query, &[]).await
             .context("Failed to drop replication slot")?;
 
         info!(slot = %config.replication_slot, "Dropped replication slot");

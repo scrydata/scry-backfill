@@ -463,6 +463,10 @@ pub fn encode_pg_binary(value: &Value, type_oid: u32) -> Result<Option<Vec<u8>>>
         }
 
         Value::Text(s) => {
+            // Check if we need to encode as NUMERIC
+            if type_oid == oid::NUMERIC {
+                return encode_string_to_numeric(s);
+            }
             Ok(Some(s.as_bytes().to_vec()))
         }
 
@@ -611,6 +615,137 @@ fn decode_numeric_to_string(data: &[u8]) -> Result<String> {
     }
 
     Ok(result)
+}
+
+/// Encode a string representation of a number to PostgreSQL binary NUMERIC format.
+///
+/// The format is:
+/// - 2 bytes: ndigits (number of base-10000 digits)
+/// - 2 bytes: weight (position of first digit relative to decimal point)
+/// - 2 bytes: sign (0x0000 = positive, 0x4000 = negative, 0xC000 = NaN)
+/// - 2 bytes: dscale (number of decimal digits after decimal point)
+/// - ndigits * 2 bytes: base-10000 digits
+fn encode_string_to_numeric(s: &str) -> Result<Option<Vec<u8>>> {
+    let s = s.trim();
+
+    // Handle special cases
+    if s.eq_ignore_ascii_case("nan") {
+        let mut buf = BytesMut::with_capacity(8);
+        buf.put_i16(0);      // ndigits
+        buf.put_i16(0);      // weight
+        buf.put_u16(0xC000); // sign = NaN
+        buf.put_u16(0);      // dscale
+        return Ok(Some(buf.to_vec()));
+    }
+
+    // Handle zero
+    if s == "0" || s == "0.0" || s == "-0" || s == "-0.0" {
+        let mut buf = BytesMut::with_capacity(8);
+        buf.put_i16(0);      // ndigits
+        buf.put_i16(0);      // weight
+        buf.put_u16(0x0000); // sign = positive
+        buf.put_u16(0);      // dscale
+        return Ok(Some(buf.to_vec()));
+    }
+
+    // Parse sign
+    let (is_negative, s) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+
+    // Split into integer and fractional parts
+    let (int_part, frac_part) = if let Some(dot_pos) = s.find('.') {
+        (&s[..dot_pos], &s[dot_pos + 1..])
+    } else {
+        (s, "")
+    };
+
+    // Remove leading zeros from integer part (but keep at least one digit)
+    let int_part = int_part.trim_start_matches('0');
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+
+    // Calculate dscale (number of decimal places)
+    let dscale = frac_part.len() as u16;
+
+    // Combine integer and fractional parts, padding fractional to multiple of 4
+    let frac_padded_len = ((frac_part.len() + 3) / 4) * 4;
+    let mut full_digits = String::with_capacity(int_part.len() + frac_padded_len);
+
+    // Pad integer part to multiple of 4 from the left
+    let int_pad = (4 - (int_part.len() % 4)) % 4;
+    for _ in 0..int_pad {
+        full_digits.push('0');
+    }
+    full_digits.push_str(int_part);
+    full_digits.push_str(frac_part);
+
+    // Pad fractional part to multiple of 4
+    let frac_pad = (4 - (frac_part.len() % 4)) % 4;
+    for _ in 0..frac_pad {
+        full_digits.push('0');
+    }
+
+    // Convert to base-10000 digits
+    let mut digits: Vec<i16> = Vec::new();
+    for chunk in full_digits.as_bytes().chunks(4) {
+        let chunk_str = std::str::from_utf8(chunk).unwrap_or("0000");
+        let digit: i16 = chunk_str.parse().unwrap_or(0);
+        digits.push(digit);
+    }
+
+    // Remove leading zero digits (but track how many we remove)
+    let leading_zeros = digits.iter().take_while(|&&d| d == 0).count();
+    let digits: Vec<i16> = digits.into_iter().skip(leading_zeros).collect();
+
+    // Remove trailing zero digits only from the fractional part
+    let int_digit_count = (int_part.len() + int_pad) / 4;
+    let digits = if digits.len() > int_digit_count.saturating_sub(leading_zeros) {
+        let min_keep = int_digit_count.saturating_sub(leading_zeros);
+        let mut trimmed = digits;
+        while trimmed.len() > min_keep && trimmed.last() == Some(&0) {
+            trimmed.pop();
+        }
+        trimmed
+    } else {
+        digits
+    };
+
+    // If all digits are zero, return zero
+    if digits.is_empty() || digits.iter().all(|&d| d == 0) {
+        let mut buf = BytesMut::with_capacity(8);
+        buf.put_i16(0);      // ndigits
+        buf.put_i16(0);      // weight
+        buf.put_u16(0x0000); // sign
+        buf.put_u16(dscale); // dscale
+        return Ok(Some(buf.to_vec()));
+    }
+
+    // Calculate weight: position of first digit relative to decimal point
+    // Weight is the exponent of the first base-10000 digit
+    // For integer 12345, padded to 00012345, we have digits [1, 2345]
+    // The "1" represents 1 * 10000^1, so weight = 1
+    let total_int_groups = (int_part.len() + int_pad) / 4;
+    let weight = (total_int_groups as i16) - 1 - (leading_zeros as i16);
+
+    // Build the buffer
+    let ndigits = digits.len() as i16;
+    let sign: u16 = if is_negative { 0x4000 } else { 0x0000 };
+
+    let mut buf = BytesMut::with_capacity(8 + digits.len() * 2);
+    buf.put_i16(ndigits);
+    buf.put_i16(weight);
+    buf.put_u16(sign);
+    buf.put_u16(dscale);
+
+    for digit in digits {
+        buf.put_i16(digit);
+    }
+
+    Ok(Some(buf.to_vec()))
 }
 
 /// Decode a PostgreSQL array from binary format.

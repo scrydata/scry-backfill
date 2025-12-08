@@ -20,13 +20,9 @@ use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
-mod protocol;
-mod source;
-mod target;
-mod types;
-
-use source::PostgresSourceConnector;
-use target::PostgresTargetWriter;
+use scry_backfill_pg::source;
+use scry_backfill_pg::source::PostgresSourceConnector;
+use scry_backfill_pg::target::PostgresTargetWriter;
 
 /// PostgreSQL database replication tool for scry-backfill.
 #[derive(Parser)]
