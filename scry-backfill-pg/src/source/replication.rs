@@ -7,10 +7,7 @@
 //! - XLogData and Primary Keepalive message handling
 //! - Standby status feedback
 //!
-//! NOTE: Full CDC streaming requires low-level protocol access that tokio-postgres
-//! doesn't directly expose. This implementation provides slot management and
-//! a framework for CDC streaming. For production use, consider using the
-//! `postgres_replication` crate or implementing a custom protocol handler.
+//! The implementation uses the CdcClient for actual replication protocol handling.
 
 use anyhow::{anyhow, Context, Result};
 use scry_backfill_core::config::SourceConfig;
@@ -19,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio_postgres::NoTls;
 use tracing::{debug, info, warn};
 
+use super::cdc_client::{CdcClient, CdcClientConfig, ReplicationMessage};
 use super::pgoutput::PgOutputDecoder;
 
 /// Replication slot information returned after creation.
@@ -36,37 +34,32 @@ pub struct ReplicationSlotInfo {
 
 /// Replication stream that yields ChangeEvents.
 ///
-/// This is a simplified implementation that provides the framework for CDC streaming.
-/// Full implementation requires direct access to the PostgreSQL replication protocol.
+/// Uses CdcClient for actual PostgreSQL replication protocol handling.
 pub struct ReplicationStream {
-    /// pgoutput message decoder
-    decoder: PgOutputDecoder,
+    /// CDC client for replication protocol
+    cdc_client: CdcClient,
+    /// pgoutput message decoder (backup)
+    _decoder: PgOutputDecoder,
     /// Last received LSN
     last_received_lsn: u64,
     /// Last processed LSN (for feedback)
     last_processed_lsn: u64,
     /// Last flushed LSN (for feedback)
     last_flushed_lsn: u64,
-    /// Time of last keepalive
+    /// Time of last keepalive received
     last_keepalive: Instant,
-    /// Interval for sending status updates
-    status_interval: Duration,
     /// Whether the stream is running
     running: bool,
     /// Buffer for pending events
     pending_events: Vec<ChangeEvent>,
     /// Current position for emitted events
     current_position: ReplicationPosition,
-    /// Configuration
+    /// Source configuration
     config: SourceConfig,
 }
 
 impl ReplicationStream {
     /// Start a replication stream from the given position.
-    ///
-    /// NOTE: This is a placeholder implementation. Full CDC streaming requires
-    /// the replication protocol which uses COPY BOTH mode. Consider using
-    /// the `postgres_replication` crate for production use.
     pub async fn start(
         config: &SourceConfig,
         from_position: ReplicationPosition,
@@ -74,16 +67,23 @@ impl ReplicationStream {
         info!(
             slot = %config.replication_slot,
             from_lsn = %from_position.to_pg_lsn(),
-            "Initializing replication stream (framework only)"
+            "Starting replication stream"
         );
 
+        // Create and connect CDC client
+        let cdc_config = CdcClientConfig::from_source_config(config);
+        let mut cdc_client = CdcClient::new(cdc_config);
+
+        cdc_client.connect().await?;
+        cdc_client.start_streaming(from_position.value).await?;
+
         Ok(Self {
-            decoder: PgOutputDecoder::new(),
+            cdc_client,
+            _decoder: PgOutputDecoder::new(),
             last_received_lsn: from_position.value,
             last_processed_lsn: from_position.value,
             last_flushed_lsn: from_position.value,
             last_keepalive: Instant::now(),
-            status_interval: Duration::from_secs(10),
             running: true,
             pending_events: Vec::new(),
             current_position: from_position,
@@ -180,9 +180,6 @@ impl ReplicationStream {
     }
 
     /// Get the next ChangeEvent from the stream.
-    ///
-    /// NOTE: This is a placeholder. Full implementation requires the
-    /// START_REPLICATION protocol which uses COPY BOTH mode.
     pub async fn next_event(&mut self) -> Result<Option<ChangeEvent>> {
         // First check for pending events
         if !self.pending_events.is_empty() {
@@ -193,22 +190,45 @@ impl ReplicationStream {
             return Ok(None);
         }
 
-        // Placeholder: In a full implementation, this would:
-        // 1. Read from the replication stream
-        // 2. Parse XLogData or keepalive messages
-        // 3. Decode pgoutput messages
-        // 4. Send status updates periodically
+        // Receive next message from CDC client
+        loop {
+            match self.cdc_client.recv_message().await? {
+                Some(ReplicationMessage::XLogData { start_lsn: _, end_lsn, server_time: _, data }) => {
+                    // Decode pgoutput data into events
+                    let events = self.cdc_client.decode_xlog_data(&data, end_lsn)?;
 
-        // For now, return None to indicate no more events
-        // Full implementation would block here waiting for replication data
-        warn!("CDC streaming not fully implemented - replication protocol requires COPY BOTH mode");
-        self.running = false;
-        Ok(None)
+                    self.last_received_lsn = end_lsn;
+                    self.current_position = ReplicationPosition::new(end_lsn);
+
+                    if !events.is_empty() {
+                        // Store pending events (except the first which we return)
+                        self.pending_events = events;
+                        return Ok(Some(self.pending_events.remove(0)));
+                    }
+                    // No events decoded, continue to next message
+                }
+                Some(ReplicationMessage::PrimaryKeepalive { end_lsn: _, server_time: _, reply_requested }) => {
+                    self.last_keepalive = Instant::now();
+
+                    if reply_requested {
+                        self.cdc_client.send_status().await?;
+                    }
+                    // Continue to next message
+                }
+                None => {
+                    // Timeout or no message - periodic status check already handled
+                    // Return None to allow caller to do other work
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     /// Stop the replication stream.
     pub async fn stop(&mut self) -> Result<()> {
         self.running = false;
+        self.cdc_client.close().await?;
+
         info!(
             last_lsn = %ReplicationPosition::new(self.last_received_lsn).to_pg_lsn(),
             "Replication stream stopped"
@@ -235,6 +255,7 @@ impl ReplicationStream {
     pub fn update_processed_lsn(&mut self, lsn: u64) {
         if lsn > self.last_processed_lsn {
             self.last_processed_lsn = lsn;
+            self.cdc_client.update_processed_lsn(lsn);
         }
     }
 
@@ -242,14 +263,18 @@ impl ReplicationStream {
     pub fn update_flushed_lsn(&mut self, lsn: u64) {
         if lsn > self.last_flushed_lsn {
             self.last_flushed_lsn = lsn;
+            self.cdc_client.update_flushed_lsn(lsn);
         }
     }
 
-    /// Decode raw pgoutput data into ChangeEvents.
-    ///
-    /// This can be used when receiving data through an external mechanism.
-    pub fn decode_pgoutput_data(&mut self, data: &[u8]) -> Result<Vec<ChangeEvent>> {
-        self.decoder.decode_to_events(data, self.current_position)
+    /// Send status update to server.
+    pub async fn send_status(&mut self) -> Result<()> {
+        self.cdc_client.send_status().await
+    }
+
+    /// Time since last keepalive.
+    pub fn time_since_keepalive(&self) -> Duration {
+        self.last_keepalive.elapsed()
     }
 
     /// Get replication slot status.

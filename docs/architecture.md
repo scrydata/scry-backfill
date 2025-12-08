@@ -5,20 +5,32 @@ This document describes the system architecture, core abstractions, and data flo
 ## System Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                     BackfillOrchestrator                        │
-│  ┌──────────────┐    ┌───────────────┐    ┌──────────────────┐  │
-│  │SourceConnector│──>│  Rate Limiter │──>│  TargetWriter    │  │
-│  │  (Snapshot)   │   │ (Token Bucket)│   │  (COPY/DML)      │  │
-│  └──────────────┘    └───────────────┘    └──────────────────┘  │
-│         │                                          │            │
-│         │              Progress                    │            │
-│         └─────────────┬──────────────────────────►│            │
-│                       │                                         │
-│               ┌───────┴───────┐                                 │
-│               │ Checkpointing │                                 │
-│               └───────────────┘                                 │
-└─────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│                          BackfillOrchestrator                              │
+│                                                                            │
+│  ┌──────────────┐    ┌───────────────┐    ┌──────────────────┐            │
+│  │SourceConnector│──>│  Rate Limiter │──>│  TargetWriter    │            │
+│  │  (Snapshot)   │   │ (Token Bucket)│   │  (COPY/DML)      │            │
+│  └──────────────┘    └───────────────┘    └──────────────────┘            │
+│         │                                          │                       │
+│         │                                          │                       │
+│  ┌──────────────┐                                  │                       │
+│  │  CdcClient   │─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ >│                       │
+│  │ (Replication)│                                  │                       │
+│  └──────────────┘                                  │                       │
+│         │                                          │                       │
+│         │              Progress                    │                       │
+│         └─────────────┬──────────────────────────►│                       │
+│                       │                                                    │
+│               ┌───────┴───────┐    ┌───────────────┐                       │
+│               │ Checkpointing │    │  WAL Monitor  │──> Alerts             │
+│               └───────────────┘    │  (Background) │                       │
+│                                    └───────────────┘                       │
+│                                                                            │
+│               ┌───────────────┐                                            │
+│               │    Metrics    │──> Mode, Lag, Throughput, LSN tracking     │
+│               └───────────────┘                                            │
+└────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Design Principles
@@ -242,11 +254,29 @@ Snapshot Mode:
   Idle → Snapshotting → Completed
 
 CDC Mode:
-  (requires checkpoint) → Streaming → (continuous)
+  (requires checkpoint with LSN) → Streaming → (continuous)
 
 Hybrid Mode:
-  Idle → Setup Replication → Snapshotting → Streaming → (continuous)
+  Idle → Start WAL Monitor → Setup Replication → Snapshotting → Streaming → (continuous)
+       │                                                              │
+       │                    ┌──────────────────────────────────────────┘
+       │                    │
+       │                    v
+       └─────────────────> On WAL Critical Alert:
+                           → Drop Slot → Save Progress → Exit with Error
 ```
+
+### Operational Modes
+
+The orchestrator tracks the current mode in metrics:
+
+| Mode | Value | Description |
+|------|-------|-------------|
+| Idle | 0 | Not started |
+| Snapshotting | 1 | Bulk copying tables |
+| Streaming | 2 | CDC streaming changes |
+| Error | 3 | Error state |
+| ShuttingDown | 4 | Graceful shutdown in progress |
 
 ### Orchestrator Structure
 

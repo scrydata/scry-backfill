@@ -115,6 +115,50 @@ max_bytes_per_second = 10485760
 burst_multiplier = 2.0
 ```
 
+### WAL Retention Monitoring
+
+```toml
+[wal_monitor]
+# Enable WAL retention monitoring
+enabled = true
+
+# Check interval in seconds
+check_interval_secs = 30
+
+# Warning threshold for disk usage percent
+# Logs warning when exceeded
+disk_warning_threshold_percent = 70
+
+# Critical threshold for disk usage percent
+# Drops replication slot and exits when exceeded
+disk_critical_threshold_percent = 85
+
+# Maximum WAL retention in bytes before warning (10 GB default)
+max_wal_bytes_warning = 10737418240
+
+# Maximum WAL retention in bytes before dropping slot (50 GB default)
+max_wal_bytes_critical = 53687091200
+
+# Optional: Path to PostgreSQL data directory for disk monitoring
+# If not set, monitors the disk with highest usage
+# pg_data_path = "/var/lib/postgresql/16/main"
+```
+
+**WAL Monitor Behavior:**
+
+| Threshold | Disk Usage | WAL Retention | Action |
+|-----------|------------|---------------|--------|
+| Normal | < 70% | < 10 GB | Normal operation |
+| Warning | >= 70% | >= 10 GB | Log warning, emit metric |
+| Critical | >= 85% | >= 50 GB | Drop slot, save progress, exit with error |
+
+The WAL monitor prevents disk exhaustion when the backfill process falls behind.
+When critical thresholds are exceeded, it performs an emergency cleanup:
+1. Logs error with details
+2. Drops the replication slot (releases WAL)
+3. Saves current progress
+4. Exits with error code
+
 ### Resilience
 
 ```toml

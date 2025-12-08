@@ -7,7 +7,13 @@
       "Bash(cargo test:*)",
       "Bash(cargo clippy:*)",
       "Bash(cat:*)",
-      "Bash(find:*)"
+      "Bash(find:*)",
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:supabase.github.io)",
+      "WebFetch(domain:lib.rs)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(cargo build:*)"
     ],
     "deny": [],
     "ask": []

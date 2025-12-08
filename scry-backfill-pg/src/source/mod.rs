@@ -1,8 +1,10 @@
 //! PostgreSQL source connector for reading data via COPY and logical replication.
 
+pub mod cdc_client;
 pub mod copy_decoder;
 pub mod pgoutput;
 pub mod replication;
+pub mod wal_monitor;
 
 use anyhow::{anyhow, Context, Result};
 use async_stream::try_stream;

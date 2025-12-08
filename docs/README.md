@@ -122,10 +122,10 @@ export SCRY_BACKFILL_LOG="debug"
 
 ## Known Limitations
 
-1. **CDC Streaming** - Requires COPY BOTH protocol not exposed by tokio-postgres
-2. **Multi-dimensional Arrays** - Stored as bytes, not fully decoded
-3. **Sequences** - Not automatically synchronized
-4. **Foreign Keys** - Constraints created but not deferred during load
+1. **Multi-dimensional Arrays** - Stored as bytes, not fully decoded (works via binary passthrough)
+2. **Sequences** - Created but values not synchronized (use `setval()` after snapshot)
+3. **Foreign Keys** - Constraints created but not deferred during load
+4. **Logical Replication** - Requires PostgreSQL `wal_level=logical` configuration
 
 See [Debugging Guide](debugging.md#known-limitations) for workarounds.
 

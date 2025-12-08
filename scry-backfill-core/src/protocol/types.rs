@@ -336,6 +336,32 @@ pub struct Progress {
     pub timestamp: SystemTime,
     /// Additional metadata.
     pub metadata: HashMap<String, String>,
+
+    // ---- CDC-specific fields ----
+
+    /// Detailed mode description (e.g., "snapshot:users", "cdc:streaming")
+    #[serde(default)]
+    pub mode_detail: Option<String>,
+
+    /// CDC lag in bytes (current server LSN - last applied LSN)
+    #[serde(default)]
+    pub cdc_lag_bytes: Option<u64>,
+
+    /// CDC lag in milliseconds (estimated based on server timestamp)
+    #[serde(default)]
+    pub cdc_lag_ms: Option<u64>,
+
+    /// Last server timestamp from CDC stream
+    #[serde(default)]
+    pub server_timestamp: Option<SystemTime>,
+
+    /// Total CDC events processed since start
+    #[serde(default)]
+    pub cdc_events_processed: u64,
+
+    /// Total CDC transactions completed
+    #[serde(default)]
+    pub cdc_transactions_completed: u64,
 }
 
 impl Progress {
@@ -349,7 +375,40 @@ impl Progress {
             current_table_rows: 0,
             timestamp: SystemTime::now(),
             metadata: HashMap::new(),
+            mode_detail: None,
+            cdc_lag_bytes: None,
+            cdc_lag_ms: None,
+            server_timestamp: None,
+            cdc_events_processed: 0,
+            cdc_transactions_completed: 0,
         }
+    }
+
+    /// Set the mode detail string.
+    pub fn set_mode_detail(&mut self, detail: impl Into<String>) {
+        self.mode_detail = Some(detail.into());
+    }
+
+    /// Update CDC lag information.
+    pub fn update_cdc_lag(&mut self, lag_bytes: u64, lag_ms: u64) {
+        self.cdc_lag_bytes = Some(lag_bytes);
+        self.cdc_lag_ms = Some(lag_ms);
+    }
+
+    /// Update CDC event counts.
+    pub fn update_cdc_counts(&mut self, events: u64, transactions: u64) {
+        self.cdc_events_processed = events;
+        self.cdc_transactions_completed = transactions;
+    }
+
+    /// Check if currently in CDC/streaming mode.
+    pub fn is_streaming(&self) -> bool {
+        self.state == BackfillState::Streaming
+    }
+
+    /// Check if snapshot is complete.
+    pub fn is_snapshot_complete(&self) -> bool {
+        matches!(self.state, BackfillState::Streaming | BackfillState::Completed)
     }
 }
 

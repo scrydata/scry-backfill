@@ -14,8 +14,6 @@ use scry_backfill_core::protocol::{
     ChangeEvent, ChangeOperation, ColumnMetadata, Progress, ReplicationPosition, Row,
     TableMetadata, TableRef, TargetWriter, Value,
 };
-use std::collections::HashMap;
-use std::time::SystemTime;
 use scry_backfill_pg::target::PostgresTargetWriter;
 
 /// Test ensure_table creates table with correct schema.
@@ -503,15 +501,11 @@ async fn test_progress_save_load() {
     writer.ensure_table(&metadata).await.unwrap();
 
     // Save progress
-    let progress = Progress {
-        state: scry_backfill_core::protocol::BackfillState::Snapshotting,
-        current_table: Some(TableRef::new(&schema, &table)),
-        completed_tables: vec![],
-        last_position: Some(ReplicationPosition::new(12345)),
-        current_table_rows: 1000,
-        timestamp: SystemTime::now(),
-        metadata: HashMap::new(),
-    };
+    let mut progress = Progress::new();
+    progress.state = scry_backfill_core::protocol::BackfillState::Snapshotting;
+    progress.current_table = Some(TableRef::new(&schema, &table));
+    progress.last_position = Some(ReplicationPosition::new(12345));
+    progress.current_table_rows = 1000;
 
     writer.save_progress(&progress).await.unwrap();
 

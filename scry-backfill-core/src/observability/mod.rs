@@ -1,7 +1,7 @@
 //! Observability infrastructure: metrics, health checks, and logging.
 
 mod health;
-mod metrics;
+pub mod metrics;
 
 pub use health::{HealthCheck, HealthStatus, ComponentHealth};
-pub use metrics::Metrics;
+pub use metrics::{Metrics, OperationalMode};

@@ -11,9 +11,11 @@ scry-backfill-pg/src/
 ├── types.rs             # PostgreSQL type OIDs and encoding/decoding
 ├── source/
 │   ├── mod.rs           # PostgresSourceConnector
+│   ├── cdc_client.rs    # CDC streaming client (replication protocol)
 │   ├── copy_decoder.rs  # COPY binary format decoder
 │   ├── pgoutput.rs      # pgoutput logical decoding
-│   └── replication.rs   # Replication slot management
+│   ├── replication.rs   # Replication slot management & streaming
+│   └── wal_monitor.rs   # Background WAL retention monitoring
 └── target/
     ├── mod.rs           # PostgresTargetWriter
     ├── copy_writer.rs   # COPY binary format writer
@@ -455,6 +457,162 @@ SELECT * FROM pg_publication_tables WHERE pubname = 'scry_backfill';
 
 -- Drop publication
 DROP PUBLICATION IF EXISTS scry_backfill;
+```
+
+## CDC Streaming
+
+### CdcClient
+
+The CDC client implements the PostgreSQL replication protocol directly:
+
+```rust
+pub struct CdcClient {
+    config: CdcClientConfig,
+    stream: Option<TcpStream>,
+    decoder: PgOutputDecoder,
+    // LSN tracking
+    last_received_lsn: u64,
+    last_processed_lsn: u64,
+    last_flushed_lsn: u64,
+}
+
+pub enum ReplicationMessage {
+    XLogData {
+        start_lsn: u64,
+        end_lsn: u64,
+        server_time: i64,
+        data: Bytes,
+    },
+    PrimaryKeepalive {
+        end_lsn: u64,
+        server_time: i64,
+        reply_requested: bool,
+    },
+}
+
+impl CdcClient {
+    /// Connect to PostgreSQL using replication protocol
+    pub async fn connect(&mut self) -> Result<()>;
+
+    /// Start streaming from the given LSN
+    pub async fn start_streaming(&mut self, from_lsn: u64) -> Result<()>;
+
+    /// Receive next replication message
+    pub async fn recv_message(&mut self) -> Result<Option<ReplicationMessage>>;
+
+    /// Send standby status update (LSN feedback)
+    pub async fn send_status(&mut self) -> Result<()>;
+
+    /// Close the connection gracefully
+    pub async fn close(&mut self) -> Result<()>;
+}
+```
+
+### Replication Protocol Flow
+
+```
+Client                                  Server
+  │                                        │
+  │──── Startup (replication=database) ───>│
+  │<─── AuthenticationMD5Password ─────────│
+  │──── PasswordMessage (MD5 hash) ───────>│
+  │<─── AuthenticationOk ──────────────────│
+  │<─── ParameterStatus (multiple) ────────│
+  │<─── BackendKeyData ────────────────────│
+  │<─── ReadyForQuery ─────────────────────│
+  │                                        │
+  │──── START_REPLICATION SLOT ... ───────>│
+  │<─── CopyBothResponse ──────────────────│
+  │                                        │
+  │<─── XLogData (WAL changes) ────────────│
+  │<─── PrimaryKeepalive ──────────────────│
+  │──── StandbyStatusUpdate (feedback) ───>│
+  │                                        │
+  │         ... continuous streaming ...   │
+  │                                        │
+  │<─── XLogData ──────────────────────────│
+  │──── StandbyStatusUpdate ──────────────>│
+  │                                        │
+```
+
+### LSN Feedback
+
+The client periodically sends status updates to acknowledge received WAL:
+
+```rust
+// StandbyStatusUpdate message format (34 bytes)
+struct StandbyStatusUpdate {
+    msg_type: u8,           // 'r'
+    write_lsn: u64,         // Last WAL written to disk
+    flush_lsn: u64,         // Last WAL flushed to disk
+    apply_lsn: u64,         // Last WAL applied to replica
+    timestamp: i64,         // Client timestamp
+    reply_requested: u8,    // 0 = no reply needed
+}
+```
+
+This prevents WAL accumulation on the server by telling it which WAL can be recycled.
+
+## WAL Retention Monitoring
+
+### WalMonitor
+
+Background task that monitors WAL retention and disk usage:
+
+```rust
+pub struct WalMonitor {
+    config: WalMonitorConfig,
+    source_config: SourceConfig,
+    alert_tx: mpsc::Sender<WalAlert>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+pub enum WalAlertLevel {
+    Normal,     // Within acceptable limits
+    Warning,    // Approaching limits
+    Critical,   // Immediate action required
+}
+
+pub struct WalAlert {
+    pub level: WalAlertLevel,
+    pub reason: String,
+    pub wal_retention_bytes: u64,
+    pub disk_usage_percent: u8,
+}
+
+impl WalMonitor {
+    /// Start the monitor as a background task
+    pub fn start(
+        config: WalMonitorConfig,
+        source_config: SourceConfig,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> (mpsc::Receiver<WalAlert>, JoinHandle<()>);
+}
+```
+
+### Monitoring Queries
+
+```sql
+-- Get WAL retention for a slot
+SELECT
+    pg_current_wal_lsn()::text as current_lsn,
+    restart_lsn::text as restart_lsn,
+    COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint as wal_diff
+FROM pg_replication_slots
+WHERE slot_name = 'scry_backfill';
+```
+
+### Disk Monitoring
+
+Uses the `sysinfo` crate to monitor disk usage:
+
+```rust
+let disks = Disks::new_with_refreshed_list();
+for disk in disks.list() {
+    let total = disk.total_space();
+    let available = disk.available_space();
+    let used_percent = ((total - available) as f64 / total as f64) * 100.0;
+}
 ```
 
 ## DDL Generation

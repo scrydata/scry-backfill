@@ -31,6 +31,9 @@ pub struct Config {
     /// Rate limiting configuration
     pub rate_limiter: RateLimiterConfig,
 
+    /// WAL retention monitoring configuration
+    pub wal_monitor: WalMonitorConfig,
+
     /// Event receiver (HTTP server) configuration
     pub event_receiver: EventReceiverConfig,
 
@@ -51,6 +54,7 @@ impl Default for Config {
             source: SourceConfig::default(),
             target: TargetConfig::default(),
             rate_limiter: RateLimiterConfig::default(),
+            wal_monitor: WalMonitorConfig::default(),
             event_receiver: EventReceiverConfig::default(),
             resilience: ResilienceConfig::default(),
             dlq: DlqConfig::default(),
@@ -84,6 +88,12 @@ impl Config {
             .set_default("rate_limiter.max_rows_per_second", 10000)?
             .set_default("rate_limiter.max_bytes_per_second", 10_485_760i64)?
             .set_default("rate_limiter.burst_multiplier", 2.0)?
+            .set_default("wal_monitor.enabled", true)?
+            .set_default("wal_monitor.check_interval_secs", 30)?
+            .set_default("wal_monitor.disk_warning_threshold_percent", 70)?
+            .set_default("wal_monitor.disk_critical_threshold_percent", 85)?
+            .set_default("wal_monitor.max_wal_bytes_warning", 10_737_418_240i64)?  // 10 GB
+            .set_default("wal_monitor.max_wal_bytes_critical", 53_687_091_200i64)? // 50 GB
             .set_default("event_receiver.enabled", true)?
             .set_default("event_receiver.listen_address", "0.0.0.0:8080")?
             .set_default("event_receiver.http2_only", true)?
@@ -372,6 +382,62 @@ impl Default for RateLimiterConfig {
             max_bytes_per_second: 10_485_760, // 10 MB/s
             burst_multiplier: 2.0,
         }
+    }
+}
+
+/// WAL retention monitoring configuration.
+///
+/// Monitors PostgreSQL WAL accumulation during CDC streaming.
+/// When replication slots hold WAL, disk usage can grow unbounded.
+/// This configuration allows automatic cleanup when thresholds are exceeded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WalMonitorConfig {
+    /// Enable WAL retention monitoring
+    pub enabled: bool,
+
+    /// Check interval in seconds
+    pub check_interval_secs: u64,
+
+    /// Warning threshold for disk usage percent.
+    /// Logs a warning when disk usage exceeds this threshold.
+    pub disk_warning_threshold_percent: u8,
+
+    /// Critical threshold for disk usage percent.
+    /// Drops replication slots and exits when exceeded.
+    pub disk_critical_threshold_percent: u8,
+
+    /// Maximum WAL retention in bytes before warning.
+    /// Based on pg_wal_lsn_diff() between current LSN and slot's restart_lsn.
+    pub max_wal_bytes_warning: u64,
+
+    /// Maximum WAL retention in bytes before dropping slots (critical).
+    /// Triggers emergency cleanup and graceful shutdown.
+    pub max_wal_bytes_critical: u64,
+
+    /// Path to the PostgreSQL data directory (for pg_wal size monitoring).
+    /// If not set, uses disk usage of the root filesystem.
+    pub pg_data_path: Option<String>,
+}
+
+impl Default for WalMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval_secs: 30,
+            disk_warning_threshold_percent: 70,
+            disk_critical_threshold_percent: 85,
+            max_wal_bytes_warning: 10 * 1024 * 1024 * 1024,     // 10 GB
+            max_wal_bytes_critical: 50 * 1024 * 1024 * 1024,    // 50 GB
+            pg_data_path: None,
+        }
+    }
+}
+
+impl WalMonitorConfig {
+    /// Get check interval as Duration.
+    pub fn check_interval(&self) -> Duration {
+        Duration::from_secs(self.check_interval_secs)
     }
 }
 

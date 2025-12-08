@@ -2,10 +2,11 @@
 //!
 //! Creates and maintains a copy of production PostgreSQL databases for testing.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use scry_backfill_core::config::BackfillMode;
+use scry_backfill_core::observability::metrics::{Metrics, OperationalMode};
 use scry_backfill_core::protocol::{
     BackfillState, Progress, ReplicationPosition, Row, SourceConnector, TableRef, TargetWriter,
 };
@@ -14,13 +15,15 @@ use scry_backfill_core::Config;
 use scry_protocol::database_event::DatabaseEvent;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use scry_backfill_pg::source;
+use scry_backfill_pg::source::wal_monitor::{WalAlert, WalAlertLevel, WalMonitor};
 use scry_backfill_pg::source::PostgresSourceConnector;
 use scry_backfill_pg::target::PostgresTargetWriter;
 
@@ -284,7 +287,12 @@ struct PostgresOrchestrator {
     target: PostgresTargetWriter,
     rate_limiter: RateLimiter,
     progress: Progress,
+    metrics: Arc<Metrics>,
     shutdown_rx: watch::Receiver<bool>,
+    /// WAL alert receiver (set when WAL monitor is active)
+    wal_alert_rx: Option<mpsc::Receiver<WalAlert>>,
+    /// WAL monitor task handle
+    wal_monitor_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PostgresOrchestrator {
@@ -293,6 +301,7 @@ impl PostgresOrchestrator {
         let source = PostgresSourceConnector::new(config.source.clone());
         let target = PostgresTargetWriter::new(config.target.clone());
         let rate_limiter = RateLimiter::new(config.rate_limiter.clone());
+        let metrics = Arc::new(Metrics::new());
 
         Self {
             config,
@@ -300,7 +309,54 @@ impl PostgresOrchestrator {
             target,
             rate_limiter,
             progress: Progress::new(),
+            metrics,
             shutdown_rx,
+            wal_alert_rx: None,
+            wal_monitor_handle: None,
+        }
+    }
+
+    /// Start the WAL monitor background task.
+    fn start_wal_monitor(&mut self) {
+        if !self.config.wal_monitor.enabled {
+            info!("WAL monitor disabled by configuration");
+            return;
+        }
+
+        let (alert_rx, handle) = WalMonitor::start(
+            self.config.wal_monitor.clone(),
+            self.config.source.clone(),
+            self.shutdown_rx.clone(),
+        );
+
+        self.wal_alert_rx = Some(alert_rx);
+        self.wal_monitor_handle = Some(handle);
+
+        info!(
+            check_interval_secs = self.config.wal_monitor.check_interval_secs,
+            disk_warning_threshold = self.config.wal_monitor.disk_warning_threshold_percent,
+            disk_critical_threshold = self.config.wal_monitor.disk_critical_threshold_percent,
+            "WAL monitor started"
+        );
+    }
+
+    /// Stop the WAL monitor.
+    async fn stop_wal_monitor(&mut self) {
+        self.wal_alert_rx = None;
+        if let Some(handle) = self.wal_monitor_handle.take() {
+            handle.abort();
+        }
+    }
+
+    /// Check for WAL alerts (non-blocking).
+    fn check_wal_alert(&mut self) -> Option<WalAlert> {
+        if let Some(ref mut rx) = self.wal_alert_rx {
+            match rx.try_recv() {
+                Ok(alert) => Some(alert),
+                Err(_) => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -384,6 +440,9 @@ impl PostgresOrchestrator {
 
     /// Run hybrid mode (snapshot + CDC).
     async fn run_hybrid(&mut self) -> Result<()> {
+        // Start WAL monitor before any replication work
+        self.start_wal_monitor();
+
         // Skip replication setup if we're resuming from streaming state
         if self.progress.state != BackfillState::Streaming {
             // Set up replication before snapshot
@@ -397,20 +456,39 @@ impl PostgresOrchestrator {
             let snapshot_position = self.source.get_current_position().await?;
             info!(position = %snapshot_position.to_pg_lsn(), "Snapshot position captured");
 
+            // Update metrics to snapshotting mode
+            self.metrics.set_mode(OperationalMode::Snapshotting);
+            self.progress.set_mode_detail("snapshot:starting");
+
             // Run snapshot phase
             self.run_snapshot_phase().await?;
 
             // Store position for CDC
             self.progress.last_position = Some(snapshot_position);
             self.save_progress().await?;
+
+            info!(
+                from_lsn = %snapshot_position.to_pg_lsn(),
+                snapshot_tables = self.progress.completed_tables.len(),
+                "Snapshot complete, transitioning to CDC streaming"
+            );
         }
 
         // Run CDC phase
         let position = self.progress.last_position.ok_or_else(|| {
-            anyhow::anyhow!("No LSN position found after snapshot")
+            anyhow!("No LSN position found after snapshot")
         })?;
 
-        self.run_cdc_phase(position).await
+        // Update metrics to streaming mode
+        self.metrics.set_mode(OperationalMode::Streaming);
+        self.progress.set_mode_detail("cdc:streaming");
+
+        let result = self.run_cdc_phase(position).await;
+
+        // Stop WAL monitor on exit
+        self.stop_wal_monitor().await;
+
+        result
     }
 
     /// Run the snapshot phase.
@@ -674,8 +752,41 @@ impl PostgresOrchestrator {
         let checkpoint_interval = Duration::from_secs(self.config.backfill.checkpoint_interval_secs);
         let mut last_checkpoint = Instant::now();
         let mut events_since_checkpoint = 0u64;
+        let mut total_events = self.progress.cdc_events_processed;
+        let mut total_transactions = self.progress.cdc_transactions_completed;
 
         loop {
+            // Check for WAL alerts (non-blocking)
+            if let Some(alert) = self.check_wal_alert() {
+                if alert.level == WalAlertLevel::Critical {
+                    error!(
+                        reason = %alert.reason,
+                        wal_bytes = alert.wal_retention_bytes,
+                        disk_percent = alert.disk_usage_percent,
+                        "WAL retention CRITICAL - initiating emergency shutdown"
+                    );
+
+                    // Update metrics
+                    self.metrics.set_mode(OperationalMode::Error);
+                    self.metrics.update_wal_retention(alert.wal_retention_bytes, alert.disk_usage_percent);
+
+                    // Drop the replication slot to free WAL
+                    if let Err(e) = self.source.cleanup_replication().await {
+                        error!(error = %e, "Failed to cleanup replication slot during emergency shutdown");
+                    }
+
+                    // Save progress before exit
+                    self.save_progress().await?;
+
+                    return Err(anyhow!(
+                        "WAL retention exceeded critical threshold: {} ({} bytes WAL, {}% disk)",
+                        alert.reason,
+                        alert.wal_retention_bytes,
+                        alert.disk_usage_percent
+                    ));
+                }
+            }
+
             tokio::select! {
                 biased;
 
@@ -683,6 +794,7 @@ impl PostgresOrchestrator {
                 _ = self.shutdown_rx.changed() => {
                     if *self.shutdown_rx.borrow() {
                         info!("Shutdown requested, stopping CDC");
+                        self.metrics.set_mode(OperationalMode::ShuttingDown);
                         break;
                     }
                 }
@@ -696,6 +808,18 @@ impl PostgresOrchestrator {
                             // Apply rate limiting
                             self.rate_limiter.acquire(1, event_bytes).await;
 
+                            // Track transaction boundaries
+                            match event.operation {
+                                scry_backfill_core::protocol::ChangeOperation::Begin => {
+                                    self.metrics.begin_transaction();
+                                }
+                                scry_backfill_core::protocol::ChangeOperation::Commit => {
+                                    self.metrics.commit_transaction();
+                                    total_transactions += 1;
+                                }
+                                _ => {}
+                            }
+
                             // Apply the change
                             if let Err(e) = self.target.apply_change(&event).await {
                                 error!(
@@ -707,16 +831,23 @@ impl PostgresOrchestrator {
                                 // TODO: Send to DLQ
                             }
 
-                            // Update position
+                            // Update position and metrics
                             self.progress.last_position = Some(event.position);
+                            self.metrics.update_cdc_lsn(event.position.value, event.position.value, 0);
                             events_since_checkpoint += 1;
+                            total_events += 1;
 
                             // Periodic checkpoint
                             if last_checkpoint.elapsed() >= checkpoint_interval {
+                                // Update progress with CDC stats
+                                self.progress.update_cdc_counts(total_events, total_transactions);
                                 self.save_progress().await?;
+
                                 debug!(
                                     position = %event.position.to_pg_lsn(),
                                     events = events_since_checkpoint,
+                                    total_events = total_events,
+                                    transactions = total_transactions,
                                     "CDC checkpoint"
                                 );
                                 last_checkpoint = Instant::now();
@@ -725,21 +856,31 @@ impl PostgresOrchestrator {
                         }
                         Some(Err(e)) => {
                             error!(error = %e, "Error reading CDC stream");
+                            self.metrics.inc_stream_restart();
+
                             // TODO: Implement retry with backoff
                             break;
                         }
                         None => {
-                            info!("CDC stream ended");
-                            break;
+                            // No event available, yield briefly
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
                 }
             }
         }
 
-        // Final checkpoint
+        // Final checkpoint with CDC stats
+        self.progress.update_cdc_counts(total_events, total_transactions);
         self.save_progress().await?;
         self.source.stop_cdc().await?;
+
+        info!(
+            total_events = total_events,
+            total_transactions = total_transactions,
+            final_position = ?self.progress.last_position.map(|p| p.to_pg_lsn()),
+            "CDC streaming stopped"
+        );
 
         Ok(())
     }
