@@ -749,3 +749,416 @@ async fn test_null_handling() {
     connector.disconnect().await.unwrap();
     sql::drop_schema(&client, &schema).await.unwrap();
 }
+
+/// Test reading time types (TIME, TIMETZ, INTERVAL) - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_time_types() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_time (id INT PRIMARY KEY, t TIME, ttz TIMETZ, iv INTERVAL)",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_time VALUES (1, '10:30:45', '10:30:45+02:00', '1 year 2 months 3 days')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_time VALUES (2, '00:00:00', '00:00:00+00:00', '0')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_time VALUES (3, NULL, NULL, NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_time");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 3);
+
+    // Verify non-NULL rows have Bytes values
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    // TIME, TIMETZ, INTERVAL are stored as Bytes for PG-to-PG replication
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "TIME should have non-empty bytes"),
+        _ => panic!("Expected Bytes for TIME column"),
+    }
+    match &row_1.values[2] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "TIMETZ should have non-empty bytes"),
+        _ => panic!("Expected Bytes for TIMETZ column"),
+    }
+    match &row_1.values[3] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "INTERVAL should have non-empty bytes"),
+        _ => panic!("Expected Bytes for INTERVAL column"),
+    }
+
+    // Verify NULL handling
+    let row_null = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(3))).unwrap();
+    assert!(matches!(&row_null.values[1], Value::Null));
+    assert!(matches!(&row_null.values[2], Value::Null));
+    assert!(matches!(&row_null.values[3], Value::Null));
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading geometric types (POINT, BOX, CIRCLE) - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_geometric() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_geo (id INT PRIMARY KEY, pt POINT, bx BOX, cr CIRCLE)",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_geo VALUES (1, '(1.5, 2.5)', '((0,0),(1,1))', '<(0,0),5>')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_geo VALUES (2, NULL, NULL, NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_geo");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Verify geometric types are stored as Bytes
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert_eq!(b.len(), 16, "POINT should be 16 bytes (2 x float64)"),
+        _ => panic!("Expected Bytes for POINT column"),
+    }
+    match &row_1.values[2] {
+        Value::Bytes(b) => assert_eq!(b.len(), 32, "BOX should be 32 bytes (4 x float64)"),
+        _ => panic!("Expected Bytes for BOX column"),
+    }
+    match &row_1.values[3] {
+        Value::Bytes(b) => assert_eq!(b.len(), 24, "CIRCLE should be 24 bytes (3 x float64)"),
+        _ => panic!("Expected Bytes for CIRCLE column"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading network types (INET, CIDR, MACADDR) - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_network() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_net (id INT PRIMARY KEY, ip INET, net CIDR, mac MACADDR)",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_net VALUES (1, '192.168.1.1/24', '10.0.0.0/8', '08:00:2b:01:02:03')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_net VALUES (2, '::1', '::1/128', NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_net");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Verify network types are stored as Bytes
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "INET should have non-empty bytes"),
+        _ => panic!("Expected Bytes for INET column"),
+    }
+    match &row_1.values[2] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "CIDR should have non-empty bytes"),
+        _ => panic!("Expected Bytes for CIDR column"),
+    }
+    match &row_1.values[3] {
+        Value::Bytes(b) => assert_eq!(b.len(), 6, "MACADDR should be 6 bytes"),
+        _ => panic!("Expected Bytes for MACADDR column"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading range types - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_ranges() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_range (id INT PRIMARY KEY, ir INT4RANGE, dr DATERANGE)",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_range VALUES (1, '[1, 10)', '[2024-01-01, 2024-12-31)')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_range VALUES (2, 'empty', NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_range");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Verify range types are stored as Bytes
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "INT4RANGE should have non-empty bytes"),
+        _ => panic!("Expected Bytes for INT4RANGE column"),
+    }
+    match &row_1.values[2] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "DATERANGE should have non-empty bytes"),
+        _ => panic!("Expected Bytes for DATERANGE column"),
+    }
+
+    // Empty range should still be bytes
+    let row_2 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(2))).unwrap();
+    match &row_2.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "Empty range should have non-empty bytes"),
+        _ => panic!("Expected Bytes for empty INT4RANGE"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading MONEY type - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_money() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_money (id INT PRIMARY KEY, amount MONEY)",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_money VALUES (1, '$1,234.56')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_money VALUES (2, NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_money");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Verify MONEY is stored as 8 bytes
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert_eq!(b.len(), 8, "MONEY should be 8 bytes"),
+        _ => panic!("Expected Bytes for MONEY column"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading BIT and VARBIT types - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_bit_strings() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_bits (id INT PRIMARY KEY, b BIT(8), vb VARBIT(16))",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_bits VALUES (1, B'10101010', B'1100110011')",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_bits VALUES (2, NULL, NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_bits");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Verify bit types are stored as Bytes
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "BIT should have non-empty bytes"),
+        _ => panic!("Expected Bytes for BIT column"),
+    }
+    match &row_1.values[2] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "VARBIT should have non-empty bytes"),
+        _ => panic!("Expected Bytes for VARBIT column"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}
+
+/// Test reading multi-dimensional arrays - stored as bytes.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_type_multidim_arrays() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let schema = test_data::unique_schema();
+    let client = pg.client().await.expect("Should connect");
+
+    client.execute(&format!("CREATE SCHEMA {}", schema), &[]).await.unwrap();
+    client.execute(&format!(
+        "CREATE TABLE {}.test_md (id INT PRIMARY KEY, matrix INTEGER[][])",
+        schema
+    ), &[]).await.unwrap();
+
+    client.execute(&format!(
+        "INSERT INTO {}.test_md VALUES (1, ARRAY[[1,2,3],[4,5,6]])",
+        schema
+    ), &[]).await.unwrap();
+    client.execute(&format!(
+        "INSERT INTO {}.test_md VALUES (2, NULL)",
+        schema
+    ), &[]).await.unwrap();
+
+    let config = pg.source_config();
+    let mut connector = PostgresSourceConnector::new(config);
+    connector.connect().await.unwrap();
+
+    let table_ref = TableRef::new(&schema, "test_md");
+    let mut stream = connector.snapshot_table(&table_ref).await.unwrap();
+
+    let mut rows = Vec::new();
+    while let Some(result) = stream.next().await {
+        rows.push(result.unwrap());
+    }
+
+    assert_eq!(rows.len(), 2);
+
+    // Multi-dimensional arrays are stored as raw bytes for PG-to-PG
+    let row_1 = rows.iter().find(|r| matches!(&r.values[0], Value::Int32(1))).unwrap();
+
+    match &row_1.values[1] {
+        Value::Bytes(b) => assert!(!b.is_empty(), "Multi-dim array should have non-empty bytes"),
+        _ => panic!("Expected Bytes for multi-dimensional array"),
+    }
+
+    connector.disconnect().await.unwrap();
+    sql::drop_schema(&client, &schema).await.unwrap();
+}

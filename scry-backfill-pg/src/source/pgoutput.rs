@@ -701,8 +701,8 @@ impl PgOutputDecoder {
                 match &tuple.columns[i] {
                     TupleColumn::Null => ColumnValue::null(),
                     TupleColumn::Unchanged => {
-                        // Mark as unchanged - consumer should handle this
-                        ColumnValue::null() // TODO: Add Unchanged marker to ColumnValue
+                        // Mark as unchanged TOAST value - consumer should exclude from SET clause
+                        ColumnValue::unchanged(col.type_oid)
                     }
                     TupleColumn::Text(s) => {
                         // For text format, parse to Value then encode to binary

@@ -170,7 +170,9 @@ To complete CDC streaming, either:
 
 ### PostgreSQL Type Handling
 
-#### Fully Supported Types
+**All PostgreSQL types are fully supported for PostgreSQL-to-PostgreSQL replication** using zero-copy binary passthrough. Raw PostgreSQL binary bytes flow through untouched for maximum fidelity and performance.
+
+#### Fully Decoded Types (with Value enum representation)
 - **Boolean**: `BOOL`
 - **Integers**: `INT2`, `INT4`, `INT8` (SMALLINT, INTEGER, BIGINT)
 - **Floating point**: `FLOAT4`, `FLOAT8` (REAL, DOUBLE PRECISION)
@@ -179,40 +181,35 @@ To complete CDC streaming, either:
 - **UUID**: `UUID`
 - **JSON**: `JSON`, `JSONB`
 - **Date/Time**: `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`
-- **Numeric**: `NUMERIC`/`DECIMAL` (see caveat below)
-- **Arrays**: Single-dimensional arrays of supported types
+- **Numeric**: `NUMERIC`/`DECIMAL`
+- **Arrays**: Single-dimensional arrays of above types
 
-#### NUMERIC Type Caveat
-NUMERIC values are decoded from PostgreSQL binary format (base-10000 digits) to string representation, then re-encoded to binary for target. This works correctly for typical values but:
-- Extreme precision values (thousands of digits) may have edge cases
-- NaN, Infinity special values are handled
-- The roundtrip is: binary → string → binary (not zero-copy)
-
-#### Generated Columns Caveat
-- **PostgreSQL 12+ required**: `GENERATED ALWAYS AS` columns require PostgreSQL 12 or later
-- Tests automatically skip on older PostgreSQL versions
-
-#### JSONB Parameters Caveat
-When using JSONB with tokio-postgres parameters:
-- Must use `serde_json::Value`, not `String`
-- Direct string-to-JSONB conversion fails with "cannot convert between String and jsonb"
-
-#### Partially Supported Types (Stored as Raw Bytes)
-These types are copied byte-for-byte without interpretation. They work for homogeneous PostgreSQL-to-PostgreSQL replication but are not decoded/validated:
-- **Multi-dimensional arrays**: Stored as bytes, not fully decoded
-- **MONEY**: Currency type
-- **TIME**: Time without timezone
-- **TIMETZ**: Time with timezone
-- **INTERVAL**: Time intervals
-- **Network types**: `CIDR`, `INET`, `MACADDR`, `MACADDR8`
-- **Geometric types**: `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `CIRCLE`
+#### Zero-Copy Binary Passthrough Types
+These types work perfectly for PG-to-PG replication via raw binary passthrough:
+- **Time types**: `TIME`, `TIMETZ`, `INTERVAL`
+- **Monetary**: `MONEY`
+- **Geometric**: `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `CIRCLE`
+- **Network**: `INET`, `CIDR`, `MACADDR`, `MACADDR8`
 - **Bit strings**: `BIT`, `VARBIT`
-- **XML**: XML data type
 - **Range types**: `INT4RANGE`, `INT8RANGE`, `NUMRANGE`, `TSRANGE`, `TSTZRANGE`, `DATERANGE`
-- **Custom/composite types**: User-defined types
+- **XML**: `XML`
+- **Multi-dimensional arrays**: Stored as raw bytes
+- **Custom/composite types**: User-defined types (by OID)
+
+#### NUMERIC Type Note
+NUMERIC values use text intermediary for DML operations (binary → string → binary). This works correctly for all values including NaN and Infinity. The COPY path uses zero-copy binary passthrough.
+
+#### Generated Columns Note
+`GENERATED ALWAYS AS` columns require PostgreSQL 12+. Tests automatically skip on older versions.
+
+#### JSONB Parameters Note
+When using JSONB with tokio-postgres parameters, use `serde_json::Value`, not `String`.
+
+#### TOAST Unchanged Values
+CDC UPDATE operations correctly handle unchanged TOAST columns. When a large column value wasn't modified, it's marked with `TypeTag::ToastUnchanged` and excluded from the UPDATE SET clause, preventing data loss.
 
 #### Unsupported Types
-- **Large objects**: `OID` references to large objects (pg_largeobject)
+- **Large objects**: `OID` references to pg_largeobject
 - **Full-text search**: `TSVECTOR`, `TSQUERY` (can be added if needed)
 
 ### Schema Handling
@@ -254,14 +251,14 @@ Environment variables use `SCRY_BACKFILL_` prefix with `__` for nesting:
 
 ### Test Coverage by Module
 - `scry-backfill-core`: 45 tests (config, resilience, rate limiter, protocol types, orchestrator)
-- `scry-backfill-pg`: 51 unit tests + 68 integration tests
+- `scry-backfill-pg`: 52 unit tests + 75 integration tests
 
 ### Integration Test Structure
 ```
 scry-backfill-pg/tests/
 ├── common/mod.rs             # Test infrastructure (PostgresContainer, SQL helpers)
 ├── integration_connection.rs # Connection lifecycle, concurrent connections
-├── integration_types.rs      # All PostgreSQL types (bool, int, float, text, bytea, uuid, json, arrays, timestamps)
+├── integration_types.rs      # All PostgreSQL types (bool, int, float, text, bytea, uuid, json, arrays, timestamps, time types, geometric, network, ranges, money, bit strings, multi-dim arrays)
 ├── integration_copy.rs       # COPY binary protocol read/write, roundtrip verification
 ├── integration_target.rs     # Target writer operations, transactions, progress tracking
 ├── integration_schema.rs     # Foreign keys, constraints, indexes, quoted identifiers

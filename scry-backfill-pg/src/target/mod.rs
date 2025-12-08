@@ -616,16 +616,36 @@ impl PostgresTargetWriter {
         let table = TableRef::new(&event.schema, &event.table);
         let info = self.get_cached_info(&table)?;
 
-        // SET clause: all columns
-        let set_clauses: Vec<String> = event
+        // SET clause: only columns that are not unchanged TOAST values
+        // Collect (column_index, column_name) for columns we'll update
+        let columns_to_update: Vec<(usize, &String)> = event
             .columns
             .iter()
             .enumerate()
-            .map(|(i, col)| format!("{} = ${}", quote_ident(col), i + 1))
+            .filter(|(i, _)| {
+                // Skip columns marked as unchanged (TOAST values that weren't modified)
+                new_row
+                    .values
+                    .get(*i)
+                    .map(|cv| !cv.is_unchanged())
+                    .unwrap_or(true)
+            })
+            .collect();
+
+        if columns_to_update.is_empty() {
+            // All columns are unchanged - nothing to update
+            trace!(table = %table, "Skipping UPDATE - all columns unchanged");
+            return Ok(());
+        }
+
+        let set_clauses: Vec<String> = columns_to_update
+            .iter()
+            .enumerate()
+            .map(|(param_idx, (_, col))| format!("{} = ${}", quote_ident(col), param_idx + 1))
             .collect();
 
         // WHERE clause: primary key columns from old_row
-        let base_idx = event.columns.len();
+        let base_idx = columns_to_update.len();
         let where_clauses: Vec<String> = info
             .primary_key
             .iter()
@@ -645,8 +665,14 @@ impl PostgresTargetWriter {
             where_clauses.join(" AND ")
         );
 
-        // Build parameters: new values + old PK values
-        let mut params = self.db_row_to_params(new_row, &info.column_types)?;
+        // Build parameters: only non-unchanged new values + old PK values
+        let mut params: Vec<Box<dyn ToSql + Send + Sync>> = Vec::new();
+
+        for (col_idx, _) in &columns_to_update {
+            let type_oid = info.column_types.get(*col_idx).copied().unwrap_or(oid::TEXT);
+            let param = self.column_value_to_sql(&new_row.values[*col_idx], type_oid)?;
+            params.push(param);
+        }
 
         // Add old PK values
         for pk_col in &info.primary_key {
