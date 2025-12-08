@@ -4,14 +4,28 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures::StreamExt;
+use scry_backfill_core::config::BackfillMode;
+use scry_backfill_core::protocol::{
+    BackfillState, Progress, ReplicationPosition, Row, SourceConnector, TableRef, TargetWriter,
+};
+use scry_backfill_core::rate_limiter::RateLimiter;
 use scry_backfill_core::Config;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use tracing::{error, info};
+use std::time::{Duration, Instant};
+use tokio::signal;
+use tokio::sync::watch;
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod protocol;
 mod source;
 mod target;
+mod types;
+
+use source::PostgresSourceConnector;
+use target::PostgresTargetWriter;
 
 /// PostgreSQL database replication tool for scry-backfill.
 #[derive(Parser)]
@@ -47,6 +61,9 @@ enum Command {
 
     /// Force a checkpoint save
     Checkpoint,
+
+    /// Clean up replication resources (slot and publication)
+    Cleanup,
 }
 
 fn main() -> Result<()> {
@@ -72,6 +89,7 @@ fn main() -> Result<()> {
         Command::CheckConnections => check_connections(config),
         Command::SlotStatus => slot_status(config),
         Command::Checkpoint => checkpoint(config),
+        Command::Cleanup => cleanup(config),
     }
 }
 
@@ -102,14 +120,25 @@ fn run_backfill(config: Config) -> Result<()> {
         .context("Failed to create Tokio runtime")?;
 
     runtime.block_on(async move {
-        // TODO: Implement main backfill loop
-        // 1. Create PostgresBackfillProtocol
-        // 2. Create source connector and target writer
-        // 3. Create orchestrator
-        // 4. Run orchestrator with graceful shutdown
+        // Set up shutdown signal handling
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        info!("Backfill process not yet implemented");
-        Ok(())
+        // Spawn signal handler
+        tokio::spawn(async move {
+            match signal::ctrl_c().await {
+                Ok(()) => {
+                    info!("Shutdown signal received");
+                    let _ = shutdown_tx.send(true);
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to listen for shutdown signal");
+                }
+            }
+        });
+
+        // Create and run orchestrator
+        let mut orchestrator = PostgresOrchestrator::new(config, shutdown_rx);
+        orchestrator.run().await
     })
 }
 
@@ -132,13 +161,31 @@ fn check_connections(config: Config) -> Result<()> {
         .context("Failed to create Tokio runtime")?;
 
     runtime.block_on(async move {
+        // Check source connection
         info!("Checking source connection...");
-        // TODO: Implement connection check
-        info!(host = %config.source.host, "Source connection: not yet implemented");
+        let mut source = PostgresSourceConnector::new(config.source.clone());
+        match source.connect().await {
+            Ok(()) => {
+                info!(host = %config.source.host, database = %config.source.database, "Source connection: OK");
+                source.disconnect().await?;
+            }
+            Err(e) => {
+                error!(host = %config.source.host, error = %e, "Source connection: FAILED");
+            }
+        }
 
+        // Check target connection
         info!("Checking target connection...");
-        // TODO: Implement connection check
-        info!(host = %config.target.host, "Target connection: not yet implemented");
+        let mut target = PostgresTargetWriter::new(config.target.clone());
+        match target.connect().await {
+            Ok(()) => {
+                info!(host = %config.target.host, database = %config.target.database, "Target connection: OK");
+                target.disconnect().await?;
+            }
+            Err(e) => {
+                error!(host = %config.target.host, error = %e, "Target connection: FAILED");
+            }
+        }
 
         Ok(())
     })
@@ -151,12 +198,32 @@ fn slot_status(config: Config) -> Result<()> {
         .context("Failed to create Tokio runtime")?;
 
     runtime.block_on(async move {
-        info!(
-            slot = %config.source.replication_slot,
-            "Checking replication slot status..."
-        );
-        // TODO: Implement slot status check
-        info!("Slot status: not yet implemented");
+        let mut source = PostgresSourceConnector::new(config.source.clone());
+        source.connect().await?;
+
+        let slot = &config.source.replication_slot;
+        info!(slot = %slot, "Checking replication slot status...");
+
+        // Get slot info using replication module
+        match source::replication::ReplicationStream::get_slot_status(&config.source).await {
+            Ok(Some(status)) => {
+                info!(
+                    slot = %slot,
+                    active = status.active,
+                    restart_lsn = %status.restart_lsn.map(|l| l.to_pg_lsn()).unwrap_or_default(),
+                    confirmed_flush_lsn = %status.confirmed_flush_lsn.map(|l| l.to_pg_lsn()).unwrap_or_default(),
+                    "Slot status"
+                );
+            }
+            Ok(None) => {
+                info!(slot = %slot, "Slot does not exist");
+            }
+            Err(e) => {
+                error!(slot = %slot, error = %e, "Failed to get slot status");
+            }
+        }
+
+        source.disconnect().await?;
         Ok(())
     })
 }
@@ -168,9 +235,456 @@ fn checkpoint(config: Config) -> Result<()> {
         .context("Failed to create Tokio runtime")?;
 
     runtime.block_on(async move {
-        info!("Forcing checkpoint...");
-        // TODO: Implement checkpoint save
-        info!("Checkpoint: not yet implemented");
+        let mut target = PostgresTargetWriter::new(config.target.clone());
+        target.connect().await?;
+
+        // Load current progress and display it
+        match target.load_progress().await? {
+            Some(progress) => {
+                info!(
+                    state = ?progress.state,
+                    completed_tables = progress.completed_tables.len(),
+                    last_position = ?progress.last_position.map(|p| p.to_pg_lsn()),
+                    "Current progress"
+                );
+            }
+            None => {
+                info!("No existing progress found");
+            }
+        }
+
+        target.disconnect().await?;
         Ok(())
     })
+}
+
+fn cleanup(config: Config) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("Failed to create Tokio runtime")?;
+
+    runtime.block_on(async move {
+        let mut source = PostgresSourceConnector::new(config.source.clone());
+        source.connect().await?;
+
+        info!("Cleaning up replication resources...");
+        source.cleanup_replication().await?;
+
+        source.disconnect().await?;
+        info!("Cleanup complete");
+        Ok(())
+    })
+}
+
+/// Batch size for snapshot writes.
+const SNAPSHOT_BATCH_SIZE: usize = 1000;
+
+/// PostgreSQL-specific backfill orchestrator.
+struct PostgresOrchestrator {
+    config: Config,
+    source: PostgresSourceConnector,
+    target: PostgresTargetWriter,
+    rate_limiter: RateLimiter,
+    progress: Progress,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl PostgresOrchestrator {
+    /// Create a new PostgreSQL orchestrator.
+    fn new(config: Config, shutdown_rx: watch::Receiver<bool>) -> Self {
+        let source = PostgresSourceConnector::new(config.source.clone());
+        let target = PostgresTargetWriter::new(config.target.clone());
+        let rate_limiter = RateLimiter::new(config.rate_limiter.clone());
+
+        Self {
+            config,
+            source,
+            target,
+            rate_limiter,
+            progress: Progress::new(),
+            shutdown_rx,
+        }
+    }
+
+    /// Run the orchestrator.
+    async fn run(&mut self) -> Result<()> {
+        info!(mode = ?self.config.backfill.mode, "Starting PostgreSQL backfill orchestrator");
+
+        // Connect to databases
+        self.connect().await?;
+
+        // Try to load existing progress
+        if let Some(progress) = self.target.load_progress().await? {
+            info!(
+                state = ?progress.state,
+                completed_tables = progress.completed_tables.len(),
+                last_position = ?progress.last_position.map(|p| p.to_pg_lsn()),
+                "Resuming from checkpoint"
+            );
+            self.progress = progress;
+        }
+
+        // Run based on mode
+        let result = match self.config.backfill.mode {
+            BackfillMode::Snapshot => self.run_snapshot_only().await,
+            BackfillMode::Cdc => self.run_cdc_only().await,
+            BackfillMode::Hybrid => self.run_hybrid().await,
+        };
+
+        // Disconnect on exit
+        self.disconnect().await?;
+
+        result
+    }
+
+    /// Connect to source and target databases.
+    async fn connect(&mut self) -> Result<()> {
+        info!(host = %self.config.source.host, "Connecting to source database...");
+        self.source
+            .connect()
+            .await
+            .context("Failed to connect to source")?;
+
+        info!(host = %self.config.target.host, "Connecting to target database...");
+        self.target
+            .connect()
+            .await
+            .context("Failed to connect to target")?;
+
+        Ok(())
+    }
+
+    /// Disconnect from databases.
+    async fn disconnect(&mut self) -> Result<()> {
+        if self.source.is_connected() {
+            self.source.disconnect().await?;
+        }
+        if self.target.is_connected() {
+            self.target.disconnect().await?;
+        }
+        Ok(())
+    }
+
+    /// Run snapshot-only mode.
+    async fn run_snapshot_only(&mut self) -> Result<()> {
+        self.run_snapshot_phase().await?;
+        self.progress.state = BackfillState::Completed;
+        self.save_progress().await?;
+        info!("Snapshot completed successfully");
+        Ok(())
+    }
+
+    /// Run CDC-only mode.
+    async fn run_cdc_only(&mut self) -> Result<()> {
+        let position = self
+            .progress
+            .last_position
+            .ok_or_else(|| anyhow::anyhow!("CDC mode requires existing progress with LSN position"))?;
+
+        self.run_cdc_phase(position).await
+    }
+
+    /// Run hybrid mode (snapshot + CDC).
+    async fn run_hybrid(&mut self) -> Result<()> {
+        // Skip replication setup if we're resuming from streaming state
+        if self.progress.state != BackfillState::Streaming {
+            // Set up replication before snapshot
+            info!("Setting up replication...");
+            self.source
+                .setup_replication()
+                .await
+                .context("Failed to setup replication")?;
+
+            // Get snapshot position
+            let snapshot_position = self.source.get_current_position().await?;
+            info!(position = %snapshot_position.to_pg_lsn(), "Snapshot position captured");
+
+            // Run snapshot phase
+            self.run_snapshot_phase().await?;
+
+            // Store position for CDC
+            self.progress.last_position = Some(snapshot_position);
+            self.save_progress().await?;
+        }
+
+        // Run CDC phase
+        let position = self.progress.last_position.ok_or_else(|| {
+            anyhow::anyhow!("No LSN position found after snapshot")
+        })?;
+
+        self.run_cdc_phase(position).await
+    }
+
+    /// Run the snapshot phase.
+    async fn run_snapshot_phase(&mut self) -> Result<()> {
+        self.progress.state = BackfillState::Snapshotting;
+        self.save_progress().await?;
+
+        // Get tables to snapshot
+        let tables = self.get_filtered_tables().await?;
+        info!(count = tables.len(), "Tables to snapshot");
+
+        // Build set of completed tables
+        let completed: HashSet<_> = self.progress.completed_tables.iter().cloned().collect();
+
+        for table in tables {
+            // Check for shutdown
+            if *self.shutdown_rx.borrow() {
+                info!("Shutdown requested, stopping snapshot");
+                return Ok(());
+            }
+
+            // Skip completed tables
+            if completed.contains(&table) {
+                debug!(table = %table, "Skipping already completed table");
+                continue;
+            }
+
+            // Snapshot the table
+            self.progress.current_table = Some(table.clone());
+            self.progress.current_table_rows = 0;
+            self.save_progress().await?;
+
+            self.snapshot_table(&table).await?;
+
+            // Mark table as completed
+            self.progress.completed_tables.push(table.clone());
+            self.progress.current_table = None;
+            self.save_progress().await?;
+        }
+
+        info!("Snapshot phase completed");
+        Ok(())
+    }
+
+    /// Snapshot a single table.
+    async fn snapshot_table(&mut self, table: &TableRef) -> Result<()> {
+        info!(table = %table, "Starting table snapshot");
+
+        // Get metadata from source
+        let metadata = self
+            .source
+            .get_table_metadata(table)
+            .await
+            .with_context(|| format!("Failed to get metadata for {}", table))?;
+
+        info!(
+            table = %table,
+            columns = metadata.columns.len(),
+            estimated_rows = metadata.estimated_row_count,
+            "Table metadata retrieved"
+        );
+
+        // Ensure table exists on target
+        self.target
+            .ensure_table(&metadata)
+            .await
+            .with_context(|| format!("Failed to ensure table {} exists", table))?;
+
+        // Start streaming rows
+        let mut row_stream = self
+            .source
+            .snapshot_table(table)
+            .await
+            .with_context(|| format!("Failed to start snapshot for {}", table))?;
+
+        // Batch rows for efficient writes
+        let mut batch: Vec<Row> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
+        let mut total_rows = 0u64;
+        let mut total_bytes = 0u64;
+        let checkpoint_interval = Duration::from_secs(self.config.backfill.checkpoint_interval_secs);
+        let mut last_checkpoint = Instant::now();
+
+        while let Some(row_result) = row_stream.next().await {
+            let row = row_result.with_context(|| format!("Error reading row from {}", table))?;
+
+            let row_bytes = row.size_bytes() as u64;
+
+            // Apply rate limiting
+            self.rate_limiter.acquire(1, row_bytes).await;
+
+            batch.push(row);
+
+            if batch.len() >= SNAPSHOT_BATCH_SIZE {
+                let batch_to_write =
+                    std::mem::replace(&mut batch, Vec::with_capacity(SNAPSHOT_BATCH_SIZE));
+                let result = self.target.write_batch(table, batch_to_write).await?;
+                total_rows += result.rows_written;
+                total_bytes += result.bytes_written;
+                self.progress.current_table_rows = total_rows;
+
+                // Periodic checkpoint
+                if last_checkpoint.elapsed() >= checkpoint_interval {
+                    debug!(
+                        table = %table,
+                        rows = total_rows,
+                        bytes = total_bytes,
+                        "Snapshot progress"
+                    );
+                    self.save_progress().await?;
+                    last_checkpoint = Instant::now();
+                }
+            }
+
+            // Check for shutdown
+            if *self.shutdown_rx.borrow() {
+                // Write remaining batch before exiting
+                if !batch.is_empty() {
+                    let _ = self.target.write_batch(table, batch).await;
+                }
+                warn!(table = %table, rows = total_rows, "Shutdown during snapshot");
+                return Ok(());
+            }
+        }
+
+        // Write remaining rows
+        if !batch.is_empty() {
+            let result = self.target.write_batch(table, batch).await?;
+            total_rows += result.rows_written;
+            total_bytes += result.bytes_written;
+        }
+
+        info!(
+            table = %table,
+            rows = total_rows,
+            bytes = total_bytes,
+            "Table snapshot completed"
+        );
+
+        Ok(())
+    }
+
+    /// Run the CDC phase.
+    async fn run_cdc_phase(&mut self, from_position: ReplicationPosition) -> Result<()> {
+        self.progress.state = BackfillState::Streaming;
+        self.save_progress().await?;
+
+        info!(from = %from_position.to_pg_lsn(), "Starting CDC streaming");
+
+        let mut change_stream = self
+            .source
+            .start_cdc(from_position)
+            .await
+            .context("Failed to start CDC stream")?;
+
+        let checkpoint_interval = Duration::from_secs(self.config.backfill.checkpoint_interval_secs);
+        let mut last_checkpoint = Instant::now();
+        let mut events_since_checkpoint = 0u64;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                // Check for shutdown first
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        info!("Shutdown requested, stopping CDC");
+                        break;
+                    }
+                }
+
+                // Process next change event
+                event_result = change_stream.next() => {
+                    match event_result {
+                        Some(Ok(event)) => {
+                            let event_bytes = event.size_bytes() as u64;
+
+                            // Apply rate limiting
+                            self.rate_limiter.acquire(1, event_bytes).await;
+
+                            // Apply the change
+                            if let Err(e) = self.target.apply_change(&event).await {
+                                error!(
+                                    error = %e,
+                                    table = %event.table,
+                                    op = %event.operation,
+                                    "Failed to apply change event"
+                                );
+                                // TODO: Send to DLQ
+                            }
+
+                            // Update position
+                            self.progress.last_position = Some(event.position);
+                            events_since_checkpoint += 1;
+
+                            // Periodic checkpoint
+                            if last_checkpoint.elapsed() >= checkpoint_interval {
+                                self.save_progress().await?;
+                                debug!(
+                                    position = %event.position.to_pg_lsn(),
+                                    events = events_since_checkpoint,
+                                    "CDC checkpoint"
+                                );
+                                last_checkpoint = Instant::now();
+                                events_since_checkpoint = 0;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            error!(error = %e, "Error reading CDC stream");
+                            // TODO: Implement retry with backoff
+                            break;
+                        }
+                        None => {
+                            info!("CDC stream ended");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final checkpoint
+        self.save_progress().await?;
+        self.source.stop_cdc().await?;
+
+        Ok(())
+    }
+
+    /// Get filtered list of tables to replicate.
+    async fn get_filtered_tables(&self) -> Result<Vec<TableRef>> {
+        let all_tables = self.source.list_tables().await?;
+
+        let include_set: HashSet<String> = self
+            .config
+            .backfill
+            .include_tables
+            .iter()
+            .cloned()
+            .collect();
+        let exclude_set: HashSet<String> = self
+            .config
+            .backfill
+            .exclude_tables
+            .iter()
+            .cloned()
+            .collect();
+
+        let filtered: Vec<TableRef> = all_tables
+            .into_iter()
+            .filter(|t| {
+                let qualified = t.qualified_name();
+                let simple = &t.name;
+
+                // If include list specified, table must be in it
+                if !include_set.is_empty()
+                    && !include_set.contains(&qualified)
+                    && !include_set.contains(simple)
+                {
+                    return false;
+                }
+
+                // Table must not be in exclude list
+                !exclude_set.contains(&qualified) && !exclude_set.contains(simple)
+            })
+            .collect();
+
+        Ok(filtered)
+    }
+
+    /// Save progress to target database.
+    async fn save_progress(&mut self) -> Result<()> {
+        self.progress.timestamp = std::time::SystemTime::now();
+        self.target.save_progress(&self.progress).await
+    }
 }

@@ -21,6 +21,8 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 pin-project = { workspace = true }
+async-stream = "0.3"
+tokio-stream = "0.1"
 
 # PostgreSQL
 tokio-postgres = { workspace = true }
@@ -42,6 +44,8 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
+byteorder = "1.5"
+uuid = { version = "1.6", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tokio-test = { workspace = true }

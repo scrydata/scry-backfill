@@ -1,22 +1,37 @@
 //! PostgreSQL source connector for reading data via COPY and logical replication.
 
+pub mod copy_decoder;
+pub mod pgoutput;
+pub mod replication;
+
 use anyhow::{anyhow, Context, Result};
+use async_stream::try_stream;
 use async_trait::async_trait;
+use futures::Stream;
 use scry_backfill_core::config::SourceConfig;
 use scry_backfill_core::protocol::{
-    ChangeEvent, ChangeStream, ReplicationPosition, Row, RowStream, SourceConnector,
-    TableMetadata, TableRef,
+    ChangeStream, ColumnMetadata, ReplicationPosition, Row, RowStream,
+    SourceConnector, TableMetadata, TableRef,
 };
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_postgres::{Client, NoTls};
 use tracing::{debug, info, warn};
 
+use copy_decoder::CopyBinaryDecoder;
+use replication::ReplicationStream;
+
+use crate::types::quote_ident;
+
 /// PostgreSQL source connector.
 pub struct PostgresSourceConnector {
     config: SourceConfig,
     client: Arc<RwLock<Option<Client>>>,
     connected: bool,
+    /// Exported snapshot name for consistent reads
+    exported_snapshot: Option<String>,
+    /// Active replication stream
+    replication_stream: Option<ReplicationStream>,
 }
 
 impl PostgresSourceConnector {
@@ -26,12 +41,48 @@ impl PostgresSourceConnector {
             config,
             client: Arc::new(RwLock::new(None)),
             connected: false,
+            exported_snapshot: None,
+            replication_stream: None,
         }
     }
 
     /// Get the connection string.
     fn connection_string(&self) -> String {
         self.config.connection_string()
+    }
+
+    /// Get column type OIDs for a table.
+    pub async fn get_column_type_oids(&self, table: &TableRef) -> Result<Vec<u32>> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT a.atttypid
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND c.relname = $2
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                ORDER BY a.attnum
+                "#,
+                &[&table.schema, &table.name],
+            )
+            .await
+            .context("Failed to get column type OIDs")?;
+
+        let oids: Vec<u32> = rows.iter().map(|row| row.get::<_, u32>(0)).collect();
+        Ok(oids)
+    }
+
+    /// Set the exported snapshot name for consistent reads.
+    pub fn set_exported_snapshot(&mut self, snapshot: String) {
+        self.exported_snapshot = Some(snapshot);
     }
 }
 
@@ -59,8 +110,14 @@ impl SourceConnector for PostgresSourceConnector {
     }
 
     async fn disconnect(&mut self) -> Result<()> {
+        // Stop CDC if running
+        if self.replication_stream.is_some() {
+            self.stop_cdc().await?;
+        }
+
         *self.client.write().await = None;
         self.connected = false;
+        self.exported_snapshot = None;
         info!("Disconnected from PostgreSQL source");
         Ok(())
     }
@@ -168,7 +225,7 @@ impl SourceConnector for PostgresSourceConnector {
                 primary_key.push(name.clone());
             }
 
-            columns.push(scry_backfill_core::protocol::ColumnMetadata {
+            columns.push(ColumnMetadata {
                 name,
                 position: position as u32,
                 data_type,
@@ -209,26 +266,95 @@ impl SourceConnector for PostgresSourceConnector {
         })
     }
 
-    async fn snapshot_table(&self, _table: &TableRef) -> Result<RowStream> {
-        // TODO: Implement COPY-based snapshot
-        // 1. Begin serializable read-only transaction
-        // 2. Get snapshot and LSN
-        // 3. COPY table TO STDOUT WITH (FORMAT binary)
-        // 4. Stream rows through decoder
-        Err(anyhow!("Snapshot not yet implemented"))
+    async fn snapshot_table(&self, table: &TableRef) -> Result<RowStream> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        // Get column type OIDs for decoding
+        let type_oids = self.get_column_type_oids(table).await?;
+
+        info!(
+            table = %table,
+            columns = type_oids.len(),
+            "Starting table snapshot"
+        );
+
+        // Use exported snapshot if available for consistency
+        if let Some(ref snapshot) = self.exported_snapshot {
+            debug!(snapshot = %snapshot, "Using exported snapshot for consistency");
+            client
+                .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+                .await
+                .context("Failed to begin snapshot transaction")?;
+            client
+                .execute(&format!("SET TRANSACTION SNAPSHOT '{}'", snapshot), &[])
+                .await
+                .context("Failed to set transaction snapshot")?;
+        } else {
+            // Use serializable read-only transaction for point-in-time consistency
+            client
+                .execute(
+                    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+                    &[],
+                )
+                .await
+                .context("Failed to begin snapshot transaction")?;
+        }
+
+        // Execute COPY with binary format
+        let copy_query = format!(
+            "COPY {}.{} TO STDOUT WITH (FORMAT binary)",
+            quote_ident(&table.schema),
+            quote_ident(&table.name)
+        );
+
+        let copy_stream = client
+            .copy_out(&copy_query)
+            .await
+            .context("Failed to start COPY")?;
+
+        // Create the row stream
+        let stream = create_copy_row_stream(copy_stream, type_oids, self.client.clone());
+
+        Ok(Box::pin(stream))
     }
 
-    async fn start_cdc(&mut self, _from_position: ReplicationPosition) -> Result<ChangeStream> {
-        // TODO: Implement logical replication streaming
-        // 1. Ensure publication exists
-        // 2. Ensure replication slot exists
-        // 3. START_REPLICATION
-        // 4. Decode pgoutput messages
-        Err(anyhow!("CDC not yet implemented"))
+    async fn start_cdc(&mut self, from_position: ReplicationPosition) -> Result<ChangeStream> {
+        info!(
+            from_lsn = %from_position.to_pg_lsn(),
+            "Starting CDC stream"
+        );
+
+        // Start the replication stream
+        let mut stream = ReplicationStream::start(&self.config, from_position).await?;
+
+        // Convert to ChangeStream using async-stream
+        let event_stream = try_stream! {
+            loop {
+                match stream.next_event().await {
+                    Ok(Some(event)) => {
+                        yield event;
+                    }
+                    Ok(None) => {
+                        break;
+                    }
+                    Err(e) => {
+                        Err(e)?;
+                    }
+                }
+            }
+        };
+
+        Ok(Box::pin(event_stream))
     }
 
     async fn stop_cdc(&mut self) -> Result<()> {
-        // TODO: Stop the CDC stream
+        if let Some(mut stream) = self.replication_stream.take() {
+            stream.stop().await?;
+        }
+        info!("CDC stream stopped");
         Ok(())
     }
 
@@ -254,7 +380,7 @@ impl SourceConnector for PostgresSourceConnector {
             info!(publication = %publication, "Creating publication");
             client
                 .execute(
-                    &format!("CREATE PUBLICATION {} FOR ALL TABLES", publication),
+                    &format!("CREATE PUBLICATION {} FOR ALL TABLES", quote_ident(publication)),
                     &[],
                 )
                 .await
@@ -271,7 +397,14 @@ impl SourceConnector for PostgresSourceConnector {
             .get(0);
 
         if !slot_exists {
-            info!(slot = %slot, "Replication slot will be created on first CDC start");
+            info!(slot = %slot, "Creating replication slot with snapshot export");
+
+            // Create slot and get the exported snapshot
+            let slot_info = ReplicationStream::create_slot(&self.config, false).await?;
+
+            if let Some(snapshot) = slot_info.snapshot_name {
+                self.exported_snapshot = Some(snapshot);
+            }
         }
 
         Ok(())
@@ -284,17 +417,68 @@ impl SourceConnector for PostgresSourceConnector {
             .ok_or_else(|| anyhow!("Not connected"))?;
 
         let slot = &self.config.replication_slot;
+        let publication = &self.config.publication_name;
 
         // Drop replication slot if it exists
         let _ = client
             .execute(
-                &format!("SELECT pg_drop_replication_slot('{}')", slot),
-                &[],
+                "SELECT pg_drop_replication_slot($1) WHERE EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
+                &[slot],
             )
             .await;
 
         info!(slot = %slot, "Cleaned up replication slot");
+
+        // Drop publication if it exists
+        let _ = client
+            .execute(
+                &format!("DROP PUBLICATION IF EXISTS {}", quote_ident(publication)),
+                &[],
+            )
+            .await;
+
+        info!(publication = %publication, "Cleaned up publication");
+
         Ok(())
+    }
+}
+
+/// Create a stream of Rows from a COPY binary stream.
+fn create_copy_row_stream(
+    copy_stream: tokio_postgres::CopyOutStream,
+    type_oids: Vec<u32>,
+    client: Arc<RwLock<Option<Client>>>,
+) -> impl Stream<Item = Result<Row>> {
+    try_stream! {
+        let mut decoder = CopyBinaryDecoder::new(type_oids);
+
+        use futures::StreamExt;
+        tokio::pin!(copy_stream);
+        while let Some(chunk) = copy_stream.next().await {
+            let chunk = chunk.context("Error reading COPY data")?;
+            decoder.feed(&chunk);
+
+            // Yield all complete rows
+            while let Some(row) = decoder.decode_row()? {
+                yield row;
+            }
+        }
+
+        // Check for any remaining data
+        while let Some(row) = decoder.decode_row()? {
+            yield row;
+        }
+
+        // Commit the transaction
+        if let Some(ref client) = *client.read().await {
+            client.execute("COMMIT", &[]).await.context("Failed to commit snapshot transaction")?;
+        }
+
+        debug!(
+            rows = decoder.rows_decoded(),
+            bytes = decoder.bytes_processed(),
+            "Snapshot complete"
+        );
     }
 }
 

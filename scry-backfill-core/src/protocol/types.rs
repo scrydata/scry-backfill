@@ -98,7 +98,7 @@ pub struct ColumnMetadata {
 }
 
 /// A row of data from the database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// Column values in order.
     pub values: Vec<Value>,
@@ -122,7 +122,7 @@ impl Row {
 }
 
 /// A database value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
 pub enum Value {
     /// NULL value.
