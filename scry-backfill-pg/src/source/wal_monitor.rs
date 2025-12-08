@@ -363,7 +363,7 @@ impl WalMonitor {
 }
 
 /// Helper to create a WAL monitor for testing.
-#[cfg(test)]
+#[doc(hidden)]
 pub fn create_test_monitor(
     config: WalMonitorConfig,
     source_config: SourceConfig,

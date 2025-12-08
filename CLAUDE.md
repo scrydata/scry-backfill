@@ -208,9 +208,7 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 - [x] WAL monitor tests (`integration_wal_monitor.rs`)
 
 ### Remaining Work
-- [ ] Event receiver (HTTP/2) - For real-time CDC events from scry proxy
-- [ ] Dead letter queue - For failed change events
-- [ ] Prometheus metrics endpoint - Currently using atomic counters
+- [x] Prometheus metrics endpoint - HTTP server at `/metrics` (default: `0.0.0.0:9090`)
 
 ## PostgreSQL Module Structure
 

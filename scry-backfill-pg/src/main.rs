@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use scry_backfill_core::config::BackfillMode;
 use scry_backfill_core::observability::metrics::{Metrics, OperationalMode};
+use scry_backfill_core::observability::MetricsServer;
 use scry_backfill_core::protocol::{
     BackfillState, Progress, ReplicationPosition, Row, SourceConnector, TableRef, TargetWriter,
 };
@@ -363,6 +364,20 @@ impl PostgresOrchestrator {
     /// Run the orchestrator.
     async fn run(&mut self) -> Result<()> {
         info!(mode = ?self.config.backfill.mode, "Starting PostgreSQL backfill orchestrator");
+
+        // Start metrics server if enabled
+        if self.config.observability.enable_metrics_server {
+            let metrics_server = MetricsServer::new(
+                self.metrics.clone(),
+                self.config.observability.metrics_server_address.clone(),
+            );
+            let shutdown = self.shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = metrics_server.run(shutdown).await {
+                    error!("Metrics server error: {}", e);
+                }
+            });
+        }
 
         // Connect to databases
         self.connect().await?;
