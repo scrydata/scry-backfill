@@ -1,0 +1,71 @@
+[package]
+name = "scry-test-receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP FlatBuffer receiver for testing and verification"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Protocol types
+scry-protocol = { workspace = true }
+
+# HTTP server
+axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+
+# Storage
+arrow = { workspace = true }
+parquet = { workspace = true }
+rusqlite = { workspace = true }
+
+# Serialization & config
+serde = { workspace = true }
+serde_json = { workspace = true }
+config = { workspace = true }
+flexbuffers = { workspace = true }
+
+# Utilities
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dashmap = { workspace = true }
+constant_time_eq = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+parking_lot = { workspace = true }
+hdrhistogram = { workspace = true }
+xxhash-rust = { workspace = true }
+clap = { workspace = true }
+futures = { workspace = true }
+chrono = "0.4"
+tokio-stream = "0.1"
+rand = { workspace = true }
+
+[dev-dependencies]
+tokio-test = { workspace = true }
+tempfile = { workspace = true }
+criterion = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+tokio-postgres = { workspace = true }
+
+[[bin]]
+name = "scry-test-receiver"
+path = "src/main.rs"
+
+[[bench]]
+name = "parsing_bench"
+harness = false
+
+[[bench]]
+name = "e2e_bench"
+harness = false

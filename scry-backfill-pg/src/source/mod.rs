@@ -15,7 +15,7 @@ use scry_backfill_core::protocol::{
     ChangeStream, ColumnMetadata, ReplicationPosition, Row, RowStream,
     SourceConnector, TableMetadata, TableRef,
 };
-use scry_protocol::database_event::DatabaseEvent;
+use scry_protocol::database_event::{DatabaseEvent, SequenceValue};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -120,6 +120,63 @@ impl PostgresSourceConnector {
         }
 
         Ok(context)
+    }
+
+    /// Query all sequences in the database.
+    ///
+    /// Returns sequence values from all non-system schemas for synchronization
+    /// with the target database after a snapshot completes.
+    pub async fn query_sequences(&self) -> Result<Vec<SequenceValue>> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT
+                    schemaname,
+                    sequencename,
+                    COALESCE(last_value, start_value) as last_value,
+                    last_value IS NOT NULL as is_called,
+                    increment_by,
+                    min_value,
+                    max_value
+                FROM pg_sequences
+                WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY schemaname, sequencename
+                "#,
+                &[],
+            )
+            .await
+            .context("Failed to query sequences")?;
+
+        let sequences: Vec<SequenceValue> = rows
+            .iter()
+            .map(|row| {
+                let schema: String = row.get(0);
+                let name: String = row.get(1);
+                let last_value: i64 = row.get(2);
+                let is_called: bool = row.get(3);
+                let increment_by: i64 = row.get(4);
+                let min_value: i64 = row.get(5);
+                let max_value: i64 = row.get(6);
+
+                SequenceValue {
+                    schema,
+                    name,
+                    last_value,
+                    is_called,
+                    increment_by,
+                    min_value,
+                    max_value,
+                }
+            })
+            .collect();
+
+        info!(count = sequences.len(), "Queried sequence values");
+        Ok(sequences)
     }
 
     /// Snapshot a table as a stream of DatabaseEvents.

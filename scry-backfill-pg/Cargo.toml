@@ -56,6 +56,11 @@ tracing-subscriber = { workspace = true }
 # CLI
 clap = { workspace = true }
 
+# HTTP client (for producer)
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+
 # Utilities
 anyhow = { workspace = true }
 thiserror = { workspace = true }

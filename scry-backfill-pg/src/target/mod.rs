@@ -447,6 +447,13 @@ impl PostgresTargetWriter {
                 // These are markers, no action needed
                 Ok(())
             }
+            OperationType::SequenceSync
+            | OperationType::DisableForeignKeys
+            | OperationType::EnableForeignKeys => {
+                // Control directives are handled at the batch level by the receiver,
+                // not as individual events. If we see them here, just skip.
+                Ok(())
+            }
         }
     }
 
@@ -464,6 +471,9 @@ impl PostgresTargetWriter {
                             | OperationType::Rollback
                             | OperationType::SnapshotBegin
                             | OperationType::SnapshotEnd
+                            | OperationType::SequenceSync
+                            | OperationType::DisableForeignKeys
+                            | OperationType::EnableForeignKeys
                     ) {
                         result.rows_written += 1;
                     }

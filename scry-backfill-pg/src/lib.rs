@@ -10,7 +10,9 @@
 //! - `target` - Target writer for writing to PostgreSQL
 //! - `types` - PostgreSQL type OID constants and binary encoding/decoding
 //! - `protocol` - BackfillProtocol implementation (stub)
+//! - `producer` - HTTP/2 streaming client for test receiver
 
+pub mod producer;
 pub mod protocol;
 pub mod source;
 pub mod target;

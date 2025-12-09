@@ -123,3 +123,59 @@ postgres-logs-source:
 # View target Postgres logs
 postgres-logs-target:
     docker logs -f scry-backfill-target
+
+# ============================================================================
+# Benchmarks
+# ============================================================================
+
+# Run all benchmarks (requires Docker for e2e)
+bench:
+    cargo bench -p scry-test-receiver
+
+# Run static parsing benchmarks (no Docker required)
+bench-parsing:
+    cargo bench -p scry-test-receiver --bench parsing_bench
+
+# Run parsing benchmark by batch size (10, 100, 1000, 10000 events)
+bench-parsing-batch-size:
+    cargo bench -p scry-test-receiver --bench parsing_bench -- "parsing/batch_size"
+
+# Run parsing benchmark by operation type (insert vs mixed)
+bench-parsing-ops:
+    cargo bench -p scry-test-receiver --bench parsing_bench -- "parsing/operation_type"
+
+# Run parsing benchmark by column complexity
+bench-parsing-columns:
+    cargo bench -p scry-test-receiver --bench parsing_bench -- "parsing/column_complexity"
+
+# Run sustained throughput benchmark (100K events)
+bench-parsing-sustained:
+    cargo bench -p scry-test-receiver --bench parsing_bench -- "parsing/sustained"
+
+# Run parsing benchmark by text column size
+bench-parsing-text-size:
+    cargo bench -p scry-test-receiver --bench parsing_bench -- "parsing/text_size"
+
+# Run end-to-end benchmarks (requires Docker)
+bench-e2e:
+    cargo bench -p scry-test-receiver --bench e2e_bench
+
+# Run database seeding benchmark (requires Docker)
+bench-seeding:
+    cargo bench -p scry-test-receiver --bench e2e_bench -- "e2e/seeding"
+
+# Run COPY snapshot benchmark (requires Docker)
+bench-copy-snapshot:
+    cargo bench -p scry-test-receiver --bench e2e_bench -- "e2e/copy_snapshot"
+
+# Run throughput comparison: receiver vs backfill (requires Docker)
+bench-comparison:
+    cargo bench -p scry-test-receiver --bench e2e_bench -- "e2e/throughput_comparison"
+
+# Run full roundtrip benchmark (requires Docker)
+bench-roundtrip:
+    cargo bench -p scry-test-receiver --bench e2e_bench -- "e2e/roundtrip"
+
+# Quick benchmark run with reduced samples
+bench-quick FILTER="":
+    cargo bench -p scry-test-receiver -- {{FILTER}} --quick

@@ -13,7 +13,9 @@ use scry_backfill_core::protocol::{
 };
 use scry_backfill_core::rate_limiter::RateLimiter;
 use scry_backfill_core::Config;
-use scry_protocol::database_event::DatabaseEvent;
+use scry_protocol::database_event::{
+    ControlDirective, DatabaseEvent, DatabaseEventBatch, SequenceValue,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+use scry_backfill_pg::producer::{ProducerConfig, ProducerStream, StreamProducer};
 use scry_backfill_pg::source;
 use scry_backfill_pg::source::wal_monitor::{WalAlert, WalAlertLevel, WalMonitor};
 use scry_backfill_pg::source::PostgresSourceConnector;
@@ -294,6 +297,12 @@ struct PostgresOrchestrator {
     wal_alert_rx: Option<mpsc::Receiver<WalAlert>>,
     /// WAL monitor task handle
     wal_monitor_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Optional producer for streaming to a receiver (e.g., scry-platform)
+    producer: Option<StreamProducer>,
+    /// Active producer stream handle
+    producer_stream: Option<ProducerStream>,
+    /// Batch sequence counter for control signals
+    control_batch_seq: u64,
 }
 
 impl PostgresOrchestrator {
@@ -314,7 +323,77 @@ impl PostgresOrchestrator {
             shutdown_rx,
             wal_alert_rx: None,
             wal_monitor_handle: None,
+            producer: None,
+            producer_stream: None,
+            control_batch_seq: 0,
         }
+    }
+
+    /// Configure a producer for streaming batches to a receiver.
+    ///
+    /// This enables sending control signals to scry-platform or similar receivers.
+    #[allow(dead_code)]
+    fn with_producer(mut self, producer_url: &str) -> Result<Self> {
+        let config = ProducerConfig::new(producer_url);
+        let producer = StreamProducer::new(config)
+            .map_err(|e| anyhow!("Failed to create producer: {}", e))?;
+        self.producer = Some(producer);
+        Ok(self)
+    }
+
+    /// Emit a control directive to the receiver.
+    ///
+    /// If a producer is configured, sends the control batch.
+    /// Otherwise, just logs the control signal.
+    async fn emit_control_signal(&mut self, directive: ControlDirective) -> Result<()> {
+        let batch = DatabaseEventBatch::control(directive)
+            .with_batch_seq(self.control_batch_seq);
+        self.control_batch_seq += 1;
+
+        info!(directive = %directive, batch_seq = batch.batch_seq, "Emitting control signal");
+
+        if let Some(ref producer) = self.producer {
+            // Ensure we have an active stream
+            if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+                self.producer_stream = Some(producer.connect().await
+                    .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+            }
+
+            if let Some(ref mut stream) = self.producer_stream {
+                producer.send_batch(stream, &batch).await
+                    .map_err(|e| anyhow!("Failed to send control batch: {}", e))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Emit sequence synchronization signal with sequence values.
+    async fn emit_sequence_sync(&mut self, sequences: Vec<SequenceValue>) -> Result<()> {
+        let batch = DatabaseEventBatch::sequence_sync(sequences.clone())
+            .with_batch_seq(self.control_batch_seq);
+        self.control_batch_seq += 1;
+
+        info!(
+            sequences = sequences.len(),
+            batch_seq = batch.batch_seq,
+            "Emitting sequence sync signal"
+        );
+
+        if let Some(ref producer) = self.producer {
+            // Ensure we have an active stream
+            if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+                self.producer_stream = Some(producer.connect().await
+                    .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+            }
+
+            if let Some(ref mut stream) = self.producer_stream {
+                producer.send_batch(stream, &batch).await
+                    .map_err(|e| anyhow!("Failed to send sequence sync batch: {}", e))?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Start the WAL monitor background task.
@@ -437,6 +516,13 @@ impl PostgresOrchestrator {
     /// Run snapshot-only mode.
     async fn run_snapshot_only(&mut self) -> Result<()> {
         self.run_snapshot_phase().await?;
+
+        // Emit EnableForeignKeys signal after snapshot is complete
+        // This tells the receiver to recreate FK constraints
+        self.emit_control_signal(ControlDirective::EnableForeignKeys)
+            .await
+            .context("Failed to emit EnableForeignKeys signal")?;
+
         self.progress.state = BackfillState::Completed;
         self.save_progress().await?;
         info!("Snapshot completed successfully");
@@ -511,6 +597,12 @@ impl PostgresOrchestrator {
         self.progress.state = BackfillState::Snapshotting;
         self.save_progress().await?;
 
+        // Emit DisableForeignKeys signal before starting snapshot
+        // This tells the receiver to temporarily drop FK constraints
+        self.emit_control_signal(ControlDirective::DisableForeignKeys)
+            .await
+            .context("Failed to emit DisableForeignKeys signal")?;
+
         // Get tables to snapshot
         let tables = self.get_filtered_tables().await?;
         info!(count = tables.len(), "Tables to snapshot");
@@ -542,6 +634,19 @@ impl PostgresOrchestrator {
             self.progress.completed_tables.push(table.clone());
             self.progress.current_table = None;
             self.save_progress().await?;
+        }
+
+        // Query and emit sequence values after all tables are snapshotted
+        let sequences = self
+            .source
+            .query_sequences()
+            .await
+            .context("Failed to query sequences")?;
+
+        if !sequences.is_empty() {
+            self.emit_sequence_sync(sequences)
+                .await
+                .context("Failed to emit sequence sync signal")?;
         }
 
         info!("Snapshot phase completed");
