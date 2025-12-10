@@ -53,6 +53,10 @@ pub struct ProducerConfig {
     /// Optional bearer token for authentication.
     pub auth_token: Option<String>,
 
+    /// Optional shadow ID for routing events to a specific shadow instance.
+    /// Used when sending events to scry-platform.
+    pub shadow_id: Option<String>,
+
     /// Connection timeout in seconds.
     pub connect_timeout_secs: u64,
 
@@ -75,6 +79,7 @@ impl ProducerConfig {
         Self {
             url: url.to_string(),
             auth_token: None,
+            shadow_id: None,
             connect_timeout_secs: 30,
             request_timeout_secs: 60,
             max_retries: 3,
@@ -86,6 +91,12 @@ impl ProducerConfig {
     /// Set the authentication token.
     pub fn with_auth_token(mut self, token: &str) -> Self {
         self.auth_token = Some(token.to_string());
+        self
+    }
+
+    /// Set the shadow ID for routing events.
+    pub fn with_shadow_id(mut self, shadow_id: &str) -> Self {
+        self.shadow_id = Some(shadow_id.to_string());
         self
     }
 
@@ -147,6 +158,9 @@ pub struct ProducerStream {
 
     /// Authorization header value if any.
     auth_header: Option<String>,
+
+    /// Shadow ID for routing events.
+    shadow_id: Option<String>,
 
     /// Reference to the client.
     client: Client<HttpConnector, Full<Bytes>>,
@@ -214,12 +228,14 @@ impl StreamProducer {
             .map_err(|e| ProducerError::ConnectionFailed(format!("Invalid URL: {}", e)))?;
 
         let auth_header = self.config.auth_token.as_ref().map(|t| format!("Bearer {}", t));
+        let shadow_id = self.config.shadow_id.clone();
 
-        debug!(url = %uri, "Created producer stream");
+        debug!(url = %uri, shadow_id = ?shadow_id, "Created producer stream");
 
         Ok(ProducerStream {
             uri,
             auth_header,
+            shadow_id,
             client: self.client.clone(),
             timeout: Duration::from_secs(self.config.request_timeout_secs),
             active: true,
@@ -251,6 +267,11 @@ impl StreamProducer {
         // Add auth header if configured
         if let Some(auth) = &stream.auth_header {
             request_builder = request_builder.header("authorization", auth.as_str());
+        }
+
+        // Add shadow ID header for routing to scry-platform
+        if let Some(shadow_id) = &stream.shadow_id {
+            request_builder = request_builder.header("x-shadow-id", shadow_id.as_str());
         }
 
         let request = request_builder

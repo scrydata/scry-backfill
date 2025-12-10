@@ -115,14 +115,15 @@ impl ReplicationStream {
 
         // Use SQL function to create slot
         // pg_create_logical_replication_slot returns (slot_name, lsn)
+        // Cast lsn to text because pg_lsn type isn't directly supported by tokio_postgres
         let query = if temporary {
             format!(
-                "SELECT slot_name, lsn FROM pg_create_logical_replication_slot('{}', '{}', temporary => true)",
+                "SELECT slot_name, lsn::text FROM pg_create_logical_replication_slot('{}', '{}', temporary => true)",
                 slot_name, output_plugin
             )
         } else {
             format!(
-                "SELECT slot_name, lsn FROM pg_create_logical_replication_slot('{}', '{}')",
+                "SELECT slot_name, lsn::text FROM pg_create_logical_replication_slot('{}', '{}')",
                 slot_name, output_plugin
             )
         };

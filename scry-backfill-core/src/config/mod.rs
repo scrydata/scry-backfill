@@ -123,8 +123,10 @@ impl Config {
             .add_source(config::File::with_name(config_name).required(false))
             // Add environment variables with SCRY_BACKFILL_ prefix
             // Use __ for nested keys: SCRY_BACKFILL_SOURCE__HOST
+            // prefix_separator("_") ensures the single underscore after SCRY_BACKFILL is recognized
             .add_source(
                 config::Environment::with_prefix("SCRY_BACKFILL")
+                    .prefix_separator("_")
                     .separator("__")
                     .try_parsing(true),
             )
@@ -717,5 +719,45 @@ mod tests {
             config.circuit_breaker_open_timeout(),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn test_env_var_parsing() {
+        // This test verifies that environment variables override defaults
+        std::env::set_var("SCRY_BACKFILL_SOURCE__HOST", "env-host.example.com");
+        std::env::set_var("SCRY_BACKFILL_SOURCE__PORT", "5433");
+        std::env::set_var("SCRY_BACKFILL_TARGET__HOST", "target-host.example.com");
+
+        // Use a unique config name to avoid file interference
+        // NOTE: prefix_separator("_") is critical - it tells the config crate that
+        // a single underscore separates the prefix from the key, while "__" separates
+        // nested key segments. Without this, SCRY_BACKFILL_SOURCE__HOST would not be parsed.
+        let builder = config::Config::builder()
+            .set_default("source.host", "localhost").unwrap()
+            .set_default("source.port", 5432).unwrap()
+            .set_default("target.host", "localhost").unwrap()
+            .set_default("target.port", 5432).unwrap()
+            .add_source(config::File::with_name("nonexistent-test-config").required(false))
+            .add_source(
+                config::Environment::with_prefix("SCRY_BACKFILL")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .try_parsing(true),
+            )
+            .build()
+            .unwrap();
+
+        let source_host: String = builder.get("source.host").unwrap();
+        let source_port: u16 = builder.get("source.port").unwrap();
+        let target_host: String = builder.get("target.host").unwrap();
+
+        // Clean up env vars
+        std::env::remove_var("SCRY_BACKFILL_SOURCE__HOST");
+        std::env::remove_var("SCRY_BACKFILL_SOURCE__PORT");
+        std::env::remove_var("SCRY_BACKFILL_TARGET__HOST");
+
+        assert_eq!(source_host, "env-host.example.com", "SOURCE__HOST env var not applied");
+        assert_eq!(source_port, 5433, "SOURCE__PORT env var not applied");
+        assert_eq!(target_host, "target-host.example.com", "TARGET__HOST env var not applied");
     }
 }

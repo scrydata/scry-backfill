@@ -81,8 +81,11 @@ impl ReceiverConfig {
         }
 
         // Add environment variables with prefix
+        // prefix_separator("_") ensures SCRY_TEST_RECEIVER_LISTEN_ADDRESS works
+        // separator("__") allows nested keys if the config ever expands
         builder = builder.add_source(
             config::Environment::with_prefix("SCRY_TEST_RECEIVER")
+                .prefix_separator("_")
                 .separator("__")
                 .try_parsing(true),
         );
