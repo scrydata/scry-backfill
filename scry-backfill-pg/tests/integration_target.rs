@@ -671,3 +671,32 @@ async fn test_ensure_table_composite_pk() {
     writer.disconnect().await.unwrap();
     sql::drop_schema(&client, &schema).await.unwrap();
 }
+
+/// Test load_progress when progress table does not exist (first run scenario).
+///
+/// This simulates the first-run scenario where load_progress() is called
+/// before any ensure_table() call has created the progress table.
+/// The function should return Ok(None) instead of an error.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_progress_load_before_table_exists() {
+    let docker = get_docker().await;
+    let pg = PostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Should be ready");
+
+    let config = pg.target_config();
+    let mut writer = PostgresTargetWriter::new(config);
+    writer.connect().await.unwrap();
+
+    // Try to load progress BEFORE any ensure_table() call
+    // This simulates the first-run scenario where the progress table doesn't exist
+    let loaded = writer.load_progress().await.unwrap();
+
+    // Should return None, not an error
+    assert!(
+        loaded.is_none(),
+        "load_progress should return Ok(None) when progress table doesn't exist"
+    );
+
+    writer.disconnect().await.unwrap();
+}

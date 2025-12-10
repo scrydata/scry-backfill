@@ -253,7 +253,10 @@ fn checkpoint(config: Config) -> Result<()> {
                 );
             }
             None => {
-                info!("No existing progress found");
+                info!(
+                    "No existing progress found. This is expected if backfill \
+                     has not been run yet or if this is a fresh start."
+                );
             }
         }
 

@@ -145,6 +145,8 @@ impl PostgresTargetWriter {
             .as_ref()
             .ok_or_else(|| anyhow!("Not connected"))?;
 
+        debug!("Ensuring progress table _scry_backfill_progress exists");
+
         client
             .execute(
                 r#"
@@ -159,6 +161,7 @@ impl PostgresTargetWriter {
             .await
             .context("Failed to create progress table")?;
 
+        debug!("Progress table ready");
         Ok(())
     }
 
@@ -1021,17 +1024,42 @@ impl TargetWriter for PostgresTargetWriter {
                 "SELECT progress_data::text FROM _scry_backfill_progress WHERE id = 1",
                 &[],
             )
-            .await
-            .context("Failed to load progress")?;
+            .await;
+
+        // Handle "relation does not exist" error gracefully - table will be created later
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                // Check if this is a "relation does not exist" error (SQLSTATE 42P01)
+                if let Some(db_err) = e.as_db_error() {
+                    if db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_TABLE {
+                        debug!(
+                            "Progress table does not exist yet (first run), \
+                             will be created on first ensure_table() call"
+                        );
+                        return Ok(None);
+                    }
+                }
+                return Err(e).context("Failed to load progress");
+            }
+        };
 
         match result {
             Some(row) => {
                 let json: String = row.get(0);
                 let progress: Progress =
                     serde_json::from_str(&json).context("Failed to parse progress")?;
+                info!(
+                    state = ?progress.state,
+                    completed_tables = progress.completed_tables.len(),
+                    "Loaded existing progress from checkpoint"
+                );
                 Ok(Some(progress))
             }
-            None => Ok(None),
+            None => {
+                debug!("Progress table exists but no checkpoint found (fresh start)");
+                Ok(None)
+            }
         }
     }
 
