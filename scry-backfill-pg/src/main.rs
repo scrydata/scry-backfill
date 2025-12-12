@@ -229,8 +229,11 @@ fn slot_status(config: Config) -> Result<()> {
     })
 }
 
-fn checkpoint(_config: Config) -> Result<()> {
-    let checkpoint_path = progress::default_checkpoint_path();
+fn checkpoint(config: Config) -> Result<()> {
+    let checkpoint_path = config.backfill.checkpoint_path
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(progress::default_checkpoint_path);
 
     // Load current progress from file and display it
     match progress::load_progress(&checkpoint_path)? {
@@ -330,7 +333,10 @@ impl PostgresOrchestrator {
         let producer = StreamProducer::new(producer_config)
             .map_err(|e| anyhow!("Failed to create producer: {}", e))?;
 
-        let checkpoint_path = progress::default_checkpoint_path();
+        let checkpoint_path = config.backfill.checkpoint_path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(progress::default_checkpoint_path);
 
         Ok(Self {
             config,

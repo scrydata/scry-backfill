@@ -146,6 +146,12 @@ pub struct BackfillConfig {
 
     /// Checkpoint save interval in seconds
     pub checkpoint_interval_secs: u64,
+
+    /// Checkpoint file path. If not set, uses default path resolution:
+    /// 1. `/var/lib/scry-backfill/checkpoint.json` (if directory exists)
+    /// 2. `~/.scry-backfill/checkpoint.json` (if home directory available)
+    /// 3. `.scry-backfill/checkpoint.json` (fallback)
+    pub checkpoint_path: Option<String>,
 }
 
 impl Default for BackfillConfig {
@@ -155,6 +161,7 @@ impl Default for BackfillConfig {
             include_tables: Vec::new(),
             exclude_tables: Vec::new(),
             checkpoint_interval_secs: 10,
+            checkpoint_path: None,
         }
     }
 }

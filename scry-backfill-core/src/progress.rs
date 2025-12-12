@@ -8,14 +8,34 @@ use std::path::{Path, PathBuf};
 
 use crate::protocol::Progress;
 
-/// Default checkpoint directory.
+/// System-level checkpoint directory (used by Docker/production).
+pub const SYSTEM_CHECKPOINT_DIR: &str = "/var/lib/scry-backfill";
+
+/// Default checkpoint directory (relative fallback).
 pub const DEFAULT_CHECKPOINT_DIR: &str = ".scry-backfill";
 
 /// Default checkpoint filename.
 pub const DEFAULT_CHECKPOINT_FILE: &str = "checkpoint.json";
 
-/// Get the default checkpoint path.
+/// Get the default checkpoint path using priority-based resolution.
+///
+/// Priority order:
+/// 1. `/var/lib/scry-backfill/checkpoint.json` - if directory exists (Docker/production)
+/// 2. `~/.scry-backfill/checkpoint.json` - if home directory available
+/// 3. `.scry-backfill/checkpoint.json` - relative fallback
 pub fn default_checkpoint_path() -> PathBuf {
+    // Priority 1: System directory (Docker/production)
+    let system_dir = Path::new(SYSTEM_CHECKPOINT_DIR);
+    if system_dir.exists() {
+        return system_dir.join(DEFAULT_CHECKPOINT_FILE);
+    }
+
+    // Priority 2: User home directory
+    if let Some(home) = dirs::home_dir() {
+        return home.join(DEFAULT_CHECKPOINT_DIR).join(DEFAULT_CHECKPOINT_FILE);
+    }
+
+    // Priority 3: Relative fallback
     PathBuf::from(DEFAULT_CHECKPOINT_DIR).join(DEFAULT_CHECKPOINT_FILE)
 }
 
@@ -160,5 +180,65 @@ mod tests {
 
         // Should not error
         delete_checkpoint(&checkpoint_path).expect("delete checkpoint");
+    }
+
+    #[test]
+    fn test_default_checkpoint_path_is_writable() {
+        // Get the default checkpoint path
+        let checkpoint_path = default_checkpoint_path();
+
+        // Verify the path is not empty and has a filename
+        assert!(
+            checkpoint_path.file_name().is_some(),
+            "Default checkpoint path should have a filename"
+        );
+
+        // The path should be absolute (either system dir or home dir)
+        // or relative (fallback case)
+        // In any case, let's verify we can create the parent directory and write to it
+        let parent = checkpoint_path.parent().expect("checkpoint path should have parent");
+
+        // Create parent directory if it doesn't exist
+        if !parent.exists() {
+            fs::create_dir_all(parent).expect("should be able to create checkpoint directory");
+        }
+
+        // Verify we can write a test file
+        let test_file = parent.join(".write_test");
+        fs::write(&test_file, "test").expect("should be able to write to checkpoint directory");
+
+        // Clean up test file
+        let _ = fs::remove_file(&test_file);
+    }
+
+    #[test]
+    fn test_default_checkpoint_path_priority() {
+        let path = default_checkpoint_path();
+
+        // The path should end with checkpoint.json
+        assert_eq!(
+            path.file_name().and_then(|f| f.to_str()),
+            Some(DEFAULT_CHECKPOINT_FILE)
+        );
+
+        // If /var/lib/scry-backfill exists, it should be used
+        // Otherwise it should be in home dir or relative
+        let system_dir = Path::new(SYSTEM_CHECKPOINT_DIR);
+        if system_dir.exists() {
+            assert!(
+                path.starts_with(SYSTEM_CHECKPOINT_DIR),
+                "When system dir exists, checkpoint should be in system dir"
+            );
+        } else if let Some(home) = dirs::home_dir() {
+            assert!(
+                path.starts_with(&home),
+                "When home dir available, checkpoint should be in home dir"
+            );
+        } else {
+            assert!(
+                path.starts_with(DEFAULT_CHECKPOINT_DIR),
+                "Fallback should use relative path"
+            );
+        }
     }
 }

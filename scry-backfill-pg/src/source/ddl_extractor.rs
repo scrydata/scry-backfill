@@ -362,8 +362,10 @@ impl<'a> DdlExtractor<'a> {
                 let index_name: String = row.get(2);
                 let indexdef: String = row.get(3);
 
-                // Convert to IF NOT EXISTS form
-                let sql = indexdef.replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS") + ";";
+                // Convert to IF NOT EXISTS form (handle both regular and unique indexes)
+                let sql = indexdef
+                    .replace("CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS")
+                    .replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS") + ";";
 
                 DdlStatement::new(DdlObjectType::Index, schema, index_name, sql)
             })

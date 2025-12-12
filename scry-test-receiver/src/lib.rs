@@ -13,7 +13,7 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```text
 //! use scry_test_receiver::{ReceiverConfig, TestReceiverServer};
 //!
 //! let config = ReceiverConfig::default();

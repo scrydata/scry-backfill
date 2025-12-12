@@ -55,6 +55,7 @@ mode = "hybrid"  # "snapshot", "cdc", or "hybrid"
 include_tables = []  # Empty = all tables
 exclude_tables = ["_audit_log", "_migrations"]
 checkpoint_interval_secs = 10
+# checkpoint_path = "/var/lib/scry-backfill/checkpoint.json"  # Optional, auto-detected
 
 [source]
 host = "prod-db.example.com"
@@ -307,7 +308,7 @@ On restart:
 - TOAST unchanged values handled correctly in CDC UPDATE operations
 
 ### Progress Checkpoints
-- File-based JSON checkpoints (default: `.scry-backfill/checkpoint.json`)
+- File-based JSON checkpoints (auto-detected path, see Configuration section)
 - Atomic writes (temp file + rename)
 - Tracks: state, DDL phase completion, DDL categories sent, completed tables, last LSN position, CDC event counts
 
@@ -320,10 +321,20 @@ Environment variables use `SCRY_BACKFILL_` prefix with `__` for nesting:
 - `SCRY_BACKFILL_PRODUCER__ENDPOINT` - Platform endpoint URL
 - `SCRY_BACKFILL_PRODUCER__AUTH_TOKEN` - Optional auth token
 - `SCRY_BACKFILL_BACKFILL__MODE` - Operation mode (snapshot, cdc, hybrid)
+- `SCRY_BACKFILL_BACKFILL__CHECKPOINT_PATH` - Checkpoint file path (auto-detected if not set)
 - `SCRY_BACKFILL_RATE_LIMITER__MAX_ROWS_PER_SECOND` - Rate limit
 - `SCRY_BACKFILL_WAL_MONITOR__ENABLED` - Enable WAL monitoring
 - `SCRY_BACKFILL_WAL_MONITOR__DISK_CRITICAL_THRESHOLD_PERCENT` - Critical disk threshold
 - `SCRY_BACKFILL_LOG` - Log level filter (e.g., "info,scry_backfill=debug")
+
+### Checkpoint Path Auto-Detection
+
+The checkpoint file path is automatically detected using this priority:
+1. `/var/lib/scry-backfill/checkpoint.json` - if directory exists (Docker/production)
+2. `~/.scry-backfill/checkpoint.json` - if home directory is available
+3. `.scry-backfill/checkpoint.json` - fallback (relative to current directory)
+
+The Dockerfile creates `/var/lib/scry-backfill` with correct permissions, so Docker deployments work without configuration.
 
 ## Testing
 
