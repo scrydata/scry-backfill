@@ -25,9 +25,6 @@ pub struct Config {
     /// Source database connection
     pub source: SourceConfig,
 
-    /// Target database connection
-    pub target: TargetConfig,
-
     /// Rate limiting configuration
     pub rate_limiter: RateLimiterConfig,
 
@@ -46,7 +43,7 @@ pub struct Config {
     /// Observability configuration
     pub observability: ObservabilityConfig,
 
-    /// Producer configuration for streaming to scry-platform
+    /// Producer configuration for streaming to scry-platform (required)
     pub producer: ProducerSettings,
 }
 
@@ -55,7 +52,6 @@ impl Default for Config {
         Self {
             backfill: BackfillConfig::default(),
             source: SourceConfig::default(),
-            target: TargetConfig::default(),
             rate_limiter: RateLimiterConfig::default(),
             wal_monitor: WalMonitorConfig::default(),
             event_receiver: EventReceiverConfig::default(),
@@ -87,7 +83,6 @@ impl Config {
             .set_default("source.port", 5432)?
             .set_default("source.replication_slot", "scry_backfill")?
             .set_default("source.publication_name", "scry_backfill")?
-            .set_default("target.port", 5432)?
             .set_default("rate_limiter.enabled", true)?
             .set_default("rate_limiter.max_rows_per_second", 10000)?
             .set_default("rate_limiter.max_bytes_per_second", 10_485_760i64)?
@@ -252,71 +247,6 @@ impl Default for SourceConfig {
 }
 
 impl SourceConfig {
-    /// Build a connection string from this config.
-    pub fn connection_string(&self) -> String {
-        let mut parts = vec![
-            format!("host={}", self.host),
-            format!("port={}", self.port),
-            format!("dbname={}", self.database),
-            format!("user={}", self.user),
-            format!("connect_timeout={}", self.connect_timeout_secs),
-            format!("sslmode={}", self.ssl_mode.as_str()),
-        ];
-
-        if let Some(ref password) = self.password {
-            parts.push(format!("password={}", password));
-        }
-
-        parts.join(" ")
-    }
-}
-
-/// Target database connection configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TargetConfig {
-    /// Database host
-    pub host: String,
-
-    /// Database port
-    pub port: u16,
-
-    /// Database name
-    pub database: String,
-
-    /// Database user
-    pub user: String,
-
-    /// Database password (use SCRY_BACKFILL_TARGET__PASSWORD env var)
-    #[serde(skip_serializing)]
-    pub password: Option<String>,
-
-    /// Connection timeout
-    pub connect_timeout_secs: u64,
-
-    /// SSL mode
-    pub ssl_mode: SslMode,
-
-    /// Number of connections in the pool
-    pub pool_size: u32,
-}
-
-impl Default for TargetConfig {
-    fn default() -> Self {
-        Self {
-            host: "localhost".to_string(),
-            port: 5432,
-            database: "postgres".to_string(),
-            user: "postgres".to_string(),
-            password: None,
-            connect_timeout_secs: 30,
-            ssl_mode: SslMode::Prefer,
-            pool_size: 4,
-        }
-    }
-}
-
-impl TargetConfig {
     /// Build a connection string from this config.
     pub fn connection_string(&self) -> String {
         let mut parts = vec![
@@ -774,7 +704,7 @@ mod tests {
         // This test verifies that environment variables override defaults
         std::env::set_var("SCRY_BACKFILL_SOURCE__HOST", "env-host.example.com");
         std::env::set_var("SCRY_BACKFILL_SOURCE__PORT", "5433");
-        std::env::set_var("SCRY_BACKFILL_TARGET__HOST", "target-host.example.com");
+        std::env::set_var("SCRY_BACKFILL_PRODUCER__SHADOW_ID", "test-shadow");
 
         // Use a unique config name to avoid file interference
         // NOTE: prefix_separator("_") is critical - it tells the config crate that
@@ -783,8 +713,7 @@ mod tests {
         let builder = config::Config::builder()
             .set_default("source.host", "localhost").unwrap()
             .set_default("source.port", 5432).unwrap()
-            .set_default("target.host", "localhost").unwrap()
-            .set_default("target.port", 5432).unwrap()
+            .set_default("producer.shadow_id", "").unwrap()
             .add_source(config::File::with_name("nonexistent-test-config").required(false))
             .add_source(
                 config::Environment::with_prefix("SCRY_BACKFILL")
@@ -797,15 +726,15 @@ mod tests {
 
         let source_host: String = builder.get("source.host").unwrap();
         let source_port: u16 = builder.get("source.port").unwrap();
-        let target_host: String = builder.get("target.host").unwrap();
+        let shadow_id: String = builder.get("producer.shadow_id").unwrap();
 
         // Clean up env vars
         std::env::remove_var("SCRY_BACKFILL_SOURCE__HOST");
         std::env::remove_var("SCRY_BACKFILL_SOURCE__PORT");
-        std::env::remove_var("SCRY_BACKFILL_TARGET__HOST");
+        std::env::remove_var("SCRY_BACKFILL_PRODUCER__SHADOW_ID");
 
         assert_eq!(source_host, "env-host.example.com", "SOURCE__HOST env var not applied");
         assert_eq!(source_port, 5433, "SOURCE__PORT env var not applied");
-        assert_eq!(target_host, "target-host.example.com", "TARGET__HOST env var not applied");
+        assert_eq!(shadow_id, "test-shadow", "PRODUCER__SHADOW_ID env var not applied");
     }
 }

@@ -42,8 +42,11 @@ pub enum ValidationError {
     #[error("Source: host cannot be empty")]
     EmptySourceHost,
 
-    #[error("Target: host cannot be empty")]
-    EmptyTargetHost,
+    #[error("Producer: shadow_id is required")]
+    EmptyShadowId,
+
+    #[error("Producer: endpoint cannot be empty")]
+    EmptyProducerEndpoint,
 
     #[error("Event receiver: listen_address cannot be empty when enabled")]
     EmptyListenAddress,
@@ -111,9 +114,14 @@ pub fn validate(config: &Config) -> Result<(), ValidationError> {
         return Err(ValidationError::EmptySourceHost);
     }
 
-    // Target validation
-    if config.target.host.is_empty() {
-        return Err(ValidationError::EmptyTargetHost);
+    // Producer validation (required for streaming to scry-platform)
+    match &config.producer.shadow_id {
+        Some(id) if id.is_empty() => return Err(ValidationError::EmptyShadowId),
+        None => return Err(ValidationError::EmptyShadowId),
+        _ => {}
+    }
+    if config.producer.endpoint.is_empty() {
+        return Err(ValidationError::EmptyProducerEndpoint);
     }
 
     // Event receiver validation
@@ -139,24 +147,30 @@ pub fn validate(config: &Config) -> Result<(), ValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RateLimiterConfig, ResilienceConfig};
+
+    /// Create a valid config for testing (with required shadow_id set)
+    fn valid_test_config() -> Config {
+        let mut config = Config::default();
+        config.producer.shadow_id = Some("test-shadow".to_string());
+        config
+    }
 
     #[test]
     fn test_valid_config() {
-        let config = Config::default();
+        let config = valid_test_config();
         assert!(validate(&config).is_ok());
     }
 
     #[test]
     fn test_zero_row_rate() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.rate_limiter.max_rows_per_second = 0;
         assert!(matches!(validate(&config), Err(ValidationError::ZeroRowRate)));
     }
 
     #[test]
     fn test_zero_byte_rate() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.rate_limiter.max_bytes_per_second = 0;
         assert!(matches!(
             validate(&config),
@@ -166,7 +180,7 @@ mod tests {
 
     #[test]
     fn test_invalid_burst_multiplier() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.rate_limiter.burst_multiplier = 0.5;
         assert!(matches!(
             validate(&config),
@@ -176,7 +190,7 @@ mod tests {
 
     #[test]
     fn test_zero_retry_attempts() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.resilience.retry_max_attempts = 0;
         assert!(matches!(
             validate(&config),
@@ -186,7 +200,7 @@ mod tests {
 
     #[test]
     fn test_invalid_jitter_factor() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.resilience.retry_jitter_factor = 1.5;
         assert!(matches!(
             validate(&config),
@@ -196,7 +210,7 @@ mod tests {
 
     #[test]
     fn test_backoff_range_invalid() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.resilience.retry_initial_backoff_ms = 10000;
         config.resilience.retry_max_backoff_ms = 100;
         assert!(matches!(
@@ -207,7 +221,7 @@ mod tests {
 
     #[test]
     fn test_disabled_rate_limiter_skips_validation() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.rate_limiter.enabled = false;
         config.rate_limiter.max_rows_per_second = 0; // Would fail if enabled
         assert!(validate(&config).is_ok());
@@ -215,7 +229,7 @@ mod tests {
 
     #[test]
     fn test_empty_source_host() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.source.host = String::new();
         assert!(matches!(
             validate(&config),
@@ -224,8 +238,35 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_shadow_id() {
+        let mut config = valid_test_config();
+        config.producer.shadow_id = None;
+        assert!(matches!(
+            validate(&config),
+            Err(ValidationError::EmptyShadowId)
+        ));
+
+        // Also test empty string
+        config.producer.shadow_id = Some(String::new());
+        assert!(matches!(
+            validate(&config),
+            Err(ValidationError::EmptyShadowId)
+        ));
+    }
+
+    #[test]
+    fn test_empty_producer_endpoint() {
+        let mut config = valid_test_config();
+        config.producer.endpoint = String::new();
+        assert!(matches!(
+            validate(&config),
+            Err(ValidationError::EmptyProducerEndpoint)
+        ));
+    }
+
+    #[test]
     fn test_zero_checkpoint_interval() {
-        let mut config = Config::default();
+        let mut config = valid_test_config();
         config.backfill.checkpoint_interval_secs = 0;
         assert!(matches!(
             validate(&config),

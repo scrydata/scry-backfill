@@ -9,8 +9,9 @@ use scry_backfill_core::config::BackfillMode;
 use scry_backfill_core::observability::metrics::{Metrics, OperationalMode};
 use scry_backfill_core::observability::MetricsServer;
 use scry_backfill_core::protocol::{
-    BackfillState, Progress, ReplicationPosition, Row, SourceConnector, TableRef, TargetWriter,
+    BackfillState, Progress, ReplicationPosition, SourceConnector, TableRef,
 };
+use scry_backfill_core::progress;
 use scry_backfill_core::rate_limiter::RateLimiter;
 use scry_backfill_core::Config;
 use scry_protocol::database_event::{
@@ -29,7 +30,6 @@ use scry_backfill_pg::producer::{ProducerConfig, ProducerStream, StreamProducer}
 use scry_backfill_pg::source;
 use scry_backfill_pg::source::wal_monitor::{WalAlert, WalAlertLevel, WalMonitor};
 use scry_backfill_pg::source::PostgresSourceConnector;
-use scry_backfill_pg::target::PostgresTargetWriter;
 
 /// PostgreSQL database replication tool for scry-backfill.
 #[derive(Parser)]
@@ -113,7 +113,8 @@ fn run_backfill(config: Config) -> Result<()> {
     info!(
         mode = ?config.backfill.mode,
         source_host = %config.source.host,
-        target_host = %config.target.host,
+        endpoint = %config.producer.endpoint,
+        shadow_id = ?config.producer.shadow_id,
         "Starting scry-backfill-pg"
     );
 
@@ -151,7 +152,8 @@ fn validate_config(config: Config) -> Result<()> {
     info!(
         mode = ?config.backfill.mode,
         source = %config.source.host,
-        target = %config.target.host,
+        endpoint = %config.producer.endpoint,
+        shadow_id = ?config.producer.shadow_id,
         rate_limit_rows = config.rate_limiter.max_rows_per_second,
         "Configuration summary"
     );
@@ -178,18 +180,13 @@ fn check_connections(config: Config) -> Result<()> {
             }
         }
 
-        // Check target connection
-        info!("Checking target connection...");
-        let mut target = PostgresTargetWriter::new(config.target.clone());
-        match target.connect().await {
-            Ok(()) => {
-                info!(host = %config.target.host, database = %config.target.database, "Target connection: OK");
-                target.disconnect().await?;
-            }
-            Err(e) => {
-                error!(host = %config.target.host, error = %e, "Target connection: FAILED");
-            }
-        }
+        // Check producer endpoint (just validate config for now)
+        info!("Checking producer configuration...");
+        info!(
+            endpoint = %config.producer.endpoint,
+            shadow_id = ?config.producer.shadow_id,
+            "Producer configuration: OK"
+        );
 
         Ok(())
     })
@@ -232,37 +229,30 @@ fn slot_status(config: Config) -> Result<()> {
     })
 }
 
-fn checkpoint(config: Config) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to create Tokio runtime")?;
+fn checkpoint(_config: Config) -> Result<()> {
+    let checkpoint_path = progress::default_checkpoint_path();
 
-    runtime.block_on(async move {
-        let mut target = PostgresTargetWriter::new(config.target.clone());
-        target.connect().await?;
-
-        // Load current progress and display it
-        match target.load_progress().await? {
-            Some(progress) => {
-                info!(
-                    state = ?progress.state,
-                    completed_tables = progress.completed_tables.len(),
-                    last_position = ?progress.last_position.map(|p| p.to_pg_lsn()),
-                    "Current progress"
-                );
-            }
-            None => {
-                info!(
-                    "No existing progress found. This is expected if backfill \
-                     has not been run yet or if this is a fresh start."
-                );
-            }
+    // Load current progress from file and display it
+    match progress::load_progress(&checkpoint_path)? {
+        Some(p) => {
+            info!(
+                state = ?p.state,
+                completed_tables = p.completed_tables.len(),
+                last_position = ?p.last_position.map(|pos| pos.to_pg_lsn()),
+                checkpoint_file = ?checkpoint_path,
+                "Current progress"
+            );
         }
+        None => {
+            info!(
+                checkpoint_file = ?checkpoint_path,
+                "No existing progress found. This is expected if backfill \
+                 has not been run yet or if this is a fresh start."
+            );
+        }
+    }
 
-        target.disconnect().await?;
-        Ok(())
-    })
+    Ok(())
 }
 
 fn cleanup(config: Config) -> Result<()> {
@@ -288,10 +278,11 @@ fn cleanup(config: Config) -> Result<()> {
 const SNAPSHOT_BATCH_SIZE: usize = 1000;
 
 /// PostgreSQL-specific backfill orchestrator.
+///
+/// Streams database events to scry-platform via the producer.
 struct PostgresOrchestrator {
     config: Config,
     source: PostgresSourceConnector,
-    target: PostgresTargetWriter,
     rate_limiter: RateLimiter,
     progress: Progress,
     metrics: Arc<Metrics>,
@@ -300,49 +291,50 @@ struct PostgresOrchestrator {
     wal_alert_rx: Option<mpsc::Receiver<WalAlert>>,
     /// WAL monitor task handle
     wal_monitor_handle: Option<tokio::task::JoinHandle<()>>,
-    /// Optional producer for streaming to a receiver (e.g., scry-platform)
-    producer: Option<StreamProducer>,
+    /// Producer for streaming to scry-platform (required)
+    producer: StreamProducer,
     /// Active producer stream handle
     producer_stream: Option<ProducerStream>,
     /// Batch sequence counter for control signals
     control_batch_seq: u64,
+    /// Checkpoint file path
+    checkpoint_path: PathBuf,
 }
 
 impl PostgresOrchestrator {
     /// Create a new PostgreSQL orchestrator.
     ///
-    /// If producer is enabled in config, initializes the producer for streaming
-    /// events to scry-platform.
+    /// Requires producer configuration with shadow_id for streaming events to scry-platform.
     fn new(config: Config, shutdown_rx: watch::Receiver<bool>) -> Result<Self> {
         let source = PostgresSourceConnector::new(config.source.clone());
-        let target = PostgresTargetWriter::new(config.target.clone());
         let rate_limiter = RateLimiter::new(config.rate_limiter.clone());
         let metrics = Arc::new(Metrics::new());
 
-        // Initialize producer if shadow_id is configured
-        let producer = if config.producer.shadow_id.is_some() {
-            info!(
-                endpoint = %config.producer.endpoint,
-                shadow_id = ?config.producer.shadow_id,
-                "Initializing producer for scry-platform"
-            );
-            let producer_config = ProducerConfig::new(&config.producer.endpoint)
-                .with_auth_token_opt(config.producer.auth_token.as_deref())
-                .with_shadow_id_opt(config.producer.shadow_id.as_deref())
-                .with_connect_timeout(config.producer.connect_timeout_secs)
-                .with_request_timeout(config.producer.request_timeout_secs)
-                .with_max_retries(config.producer.max_retries);
-            Some(StreamProducer::new(producer_config)
-                .map_err(|e| anyhow!("Failed to create producer: {}", e))?)
-        } else {
-            debug!("Producer not configured (no shadow_id)");
-            None
-        };
+        // Producer is required - shadow_id must be set (validated in config)
+        let shadow_id = config.producer.shadow_id.as_ref()
+            .ok_or_else(|| anyhow!("Producer shadow_id is required"))?;
+
+        info!(
+            endpoint = %config.producer.endpoint,
+            shadow_id = %shadow_id,
+            "Initializing producer for scry-platform"
+        );
+
+        let producer_config = ProducerConfig::new(&config.producer.endpoint)
+            .with_auth_token_opt(config.producer.auth_token.as_deref())
+            .with_shadow_id_opt(config.producer.shadow_id.as_deref())
+            .with_connect_timeout(config.producer.connect_timeout_secs)
+            .with_request_timeout(config.producer.request_timeout_secs)
+            .with_max_retries(config.producer.max_retries);
+
+        let producer = StreamProducer::new(producer_config)
+            .map_err(|e| anyhow!("Failed to create producer: {}", e))?;
+
+        let checkpoint_path = progress::default_checkpoint_path();
 
         Ok(Self {
             config,
             source,
-            target,
             rate_limiter,
             progress: Progress::new(),
             metrics,
@@ -352,13 +344,11 @@ impl PostgresOrchestrator {
             producer,
             producer_stream: None,
             control_batch_seq: 0,
+            checkpoint_path,
         })
     }
 
     /// Emit a control directive to the receiver.
-    ///
-    /// If a producer is configured, sends the control batch.
-    /// Otherwise, just logs the control signal.
     async fn emit_control_signal(&mut self, directive: ControlDirective) -> Result<()> {
         let batch = DatabaseEventBatch::control(directive)
             .with_batch_seq(self.control_batch_seq);
@@ -366,17 +356,15 @@ impl PostgresOrchestrator {
 
         info!(directive = %directive, batch_seq = batch.batch_seq, "Emitting control signal");
 
-        if let Some(ref producer) = self.producer {
-            // Ensure we have an active stream
-            if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
-                self.producer_stream = Some(producer.connect().await
-                    .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
-            }
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
 
-            if let Some(ref mut stream) = self.producer_stream {
-                producer.send_batch(stream, &batch).await
-                    .map_err(|e| anyhow!("Failed to send control batch: {}", e))?;
-            }
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send control batch: {}", e))?;
         }
 
         Ok(())
@@ -394,17 +382,15 @@ impl PostgresOrchestrator {
             "Emitting sequence sync signal"
         );
 
-        if let Some(ref producer) = self.producer {
-            // Ensure we have an active stream
-            if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
-                self.producer_stream = Some(producer.connect().await
-                    .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
-            }
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
 
-            if let Some(ref mut stream) = self.producer_stream {
-                producer.send_batch(stream, &batch).await
-                    .map_err(|e| anyhow!("Failed to send sequence sync batch: {}", e))?;
-            }
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send sequence sync batch: {}", e))?;
         }
 
         Ok(())
@@ -502,10 +488,6 @@ impl PostgresOrchestrator {
             return Ok(0);
         }
 
-        let Some(ref producer) = self.producer else {
-            return Ok(0);
-        };
-
         // Build the batch
         let batch = DatabaseEventBatch::with_events(events)
             .with_batch_seq(self.control_batch_seq)
@@ -514,12 +496,12 @@ impl PostgresOrchestrator {
 
         // Ensure we have an active stream
         if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
-            self.producer_stream = Some(producer.connect().await
+            self.producer_stream = Some(self.producer.connect().await
                 .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
         }
 
         if let Some(ref mut stream) = self.producer_stream {
-            producer.send_batch_with_retry(stream, &batch).await
+            self.producer.send_batch_with_retry(stream, &batch).await
                 .map_err(|e| anyhow!("Failed to send event batch: {}", e))?;
         }
 
@@ -589,18 +571,18 @@ impl PostgresOrchestrator {
             });
         }
 
-        // Connect to databases
+        // Connect to source database
         self.connect().await?;
 
-        // Try to load existing progress
-        if let Some(progress) = self.target.load_progress().await? {
+        // Try to load existing progress from file
+        if let Some(p) = progress::load_progress(&self.checkpoint_path)? {
             info!(
-                state = ?progress.state,
-                completed_tables = progress.completed_tables.len(),
-                last_position = ?progress.last_position.map(|p| p.to_pg_lsn()),
+                state = ?p.state,
+                completed_tables = p.completed_tables.len(),
+                last_position = ?p.last_position.map(|pos| pos.to_pg_lsn()),
                 "Resuming from checkpoint"
             );
-            self.progress = progress;
+            self.progress = p;
         }
 
         // Run based on mode
@@ -616,7 +598,7 @@ impl PostgresOrchestrator {
         result
     }
 
-    /// Connect to source and target databases.
+    /// Connect to source database.
     async fn connect(&mut self) -> Result<()> {
         info!(host = %self.config.source.host, "Connecting to source database...");
         self.source
@@ -624,22 +606,13 @@ impl PostgresOrchestrator {
             .await
             .context("Failed to connect to source")?;
 
-        info!(host = %self.config.target.host, "Connecting to target database...");
-        self.target
-            .connect()
-            .await
-            .context("Failed to connect to target")?;
-
         Ok(())
     }
 
-    /// Disconnect from databases.
+    /// Disconnect from source database.
     async fn disconnect(&mut self) -> Result<()> {
         if self.source.is_connected() {
             self.source.disconnect().await?;
-        }
-        if self.target.is_connected() {
-            self.target.disconnect().await?;
         }
         Ok(())
     }
@@ -759,12 +732,8 @@ impl PostgresOrchestrator {
             self.progress.current_table_rows = 0;
             self.save_progress().await?;
 
-            // Use DatabaseEvent mode when producer is enabled (needed for scry-platform)
-            if self.producer.is_some() {
-                self.snapshot_table_with_events(&table).await?;
-            } else {
-                self.snapshot_table(&table).await?;
-            }
+            // Snapshot using DatabaseEvent mode for streaming to scry-platform
+            self.snapshot_table_with_events(&table).await?;
 
             // Mark table as completed
             self.progress.completed_tables.push(table.clone());
@@ -789,112 +758,15 @@ impl PostgresOrchestrator {
         Ok(())
     }
 
-    /// Snapshot a single table.
-    async fn snapshot_table(&mut self, table: &TableRef) -> Result<()> {
-        info!(table = %table, "Starting table snapshot");
-
-        // Get metadata from source
-        let metadata = self
-            .source
-            .get_table_metadata(table)
-            .await
-            .with_context(|| format!("Failed to get metadata for {}", table))?;
-
-        info!(
-            table = %table,
-            columns = metadata.columns.len(),
-            estimated_rows = metadata.estimated_row_count,
-            "Table metadata retrieved"
-        );
-
-        // Ensure table exists on target
-        self.target
-            .ensure_table(&metadata)
-            .await
-            .with_context(|| format!("Failed to ensure table {} exists", table))?;
-
-        // Start streaming rows
-        let mut row_stream = self
-            .source
-            .snapshot_table(table)
-            .await
-            .with_context(|| format!("Failed to start snapshot for {}", table))?;
-
-        // Batch rows for efficient writes
-        let mut batch: Vec<Row> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
-        let mut total_rows = 0u64;
-        let mut total_bytes = 0u64;
-        let checkpoint_interval = Duration::from_secs(self.config.backfill.checkpoint_interval_secs);
-        let mut last_checkpoint = Instant::now();
-
-        while let Some(row_result) = row_stream.next().await {
-            let row = row_result.with_context(|| format!("Error reading row from {}", table))?;
-
-            let row_bytes = row.size_bytes() as u64;
-
-            // Apply rate limiting
-            self.rate_limiter.acquire(1, row_bytes).await;
-
-            batch.push(row);
-
-            if batch.len() >= SNAPSHOT_BATCH_SIZE {
-                let batch_to_write =
-                    std::mem::replace(&mut batch, Vec::with_capacity(SNAPSHOT_BATCH_SIZE));
-                let result = self.target.write_batch(table, batch_to_write).await?;
-                total_rows += result.rows_written;
-                total_bytes += result.bytes_written;
-                self.progress.current_table_rows = total_rows;
-
-                // Periodic checkpoint
-                if last_checkpoint.elapsed() >= checkpoint_interval {
-                    debug!(
-                        table = %table,
-                        rows = total_rows,
-                        bytes = total_bytes,
-                        "Snapshot progress"
-                    );
-                    self.save_progress().await?;
-                    last_checkpoint = Instant::now();
-                }
-            }
-
-            // Check for shutdown
-            if *self.shutdown_rx.borrow() {
-                // Write remaining batch before exiting
-                if !batch.is_empty() {
-                    let _ = self.target.write_batch(table, batch).await;
-                }
-                warn!(table = %table, rows = total_rows, "Shutdown during snapshot");
-                return Ok(());
-            }
-        }
-
-        // Write remaining rows
-        if !batch.is_empty() {
-            let result = self.target.write_batch(table, batch).await?;
-            total_rows += result.rows_written;
-            total_bytes += result.bytes_written;
-        }
-
-        info!(
-            table = %table,
-            rows = total_rows,
-            bytes = total_bytes,
-            "Table snapshot completed"
-        );
-
-        Ok(())
-    }
-
-    /// Snapshot a single table using the new DatabaseEvent stream.
+    /// Snapshot a single table using the DatabaseEvent stream.
     ///
     /// This method uses the unified DatabaseEvent format with preserved
-    /// PostgreSQL binary data for zero-copy efficiency.
-    #[allow(dead_code)]
+    /// PostgreSQL binary data for zero-copy efficiency. Events are streamed
+    /// to scry-platform via the producer.
     async fn snapshot_table_with_events(&mut self, table: &TableRef) -> Result<()> {
-        info!(table = %table, "Starting table snapshot (DatabaseEvent mode)");
+        info!(table = %table, "Starting table snapshot");
 
-        // Get metadata from source
+        // Get metadata from source (for logging)
         let metadata = self
             .source
             .get_table_metadata(table)
@@ -907,12 +779,6 @@ impl PostgresOrchestrator {
             estimated_rows = metadata.estimated_row_count,
             "Table metadata retrieved"
         );
-
-        // Ensure table exists on target
-        self.target
-            .ensure_table(&metadata)
-            .await
-            .with_context(|| format!("Failed to ensure table {} exists", table))?;
 
         // Start streaming DatabaseEvents
         let mut event_stream = self
@@ -921,7 +787,7 @@ impl PostgresOrchestrator {
             .await
             .with_context(|| format!("Failed to start snapshot for {}", table))?;
 
-        // Batch events for efficient writes
+        // Batch events for efficient streaming
         let mut batch: Vec<DatabaseEvent> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
         let mut total_rows = 0u64;
         let mut total_bytes = 0u64;
@@ -941,19 +807,17 @@ impl PostgresOrchestrator {
             // Apply rate limiting
             self.rate_limiter.acquire(1, event_bytes).await;
 
+            total_rows += 1;
+            total_bytes += event_bytes;
             batch.push(event);
 
             if batch.len() >= SNAPSHOT_BATCH_SIZE {
                 let batch_to_write =
                     std::mem::replace(&mut batch, Vec::with_capacity(SNAPSHOT_BATCH_SIZE));
 
-                // Send to producer if configured
-                self.send_events_batch(batch_to_write.clone()).await?;
+                // Send to producer
+                self.send_events_batch(batch_to_write).await?;
 
-                // Write to local target
-                let result = self.target.write_database_events_batch(table, batch_to_write).await?;
-                total_rows += result.rows_written;
-                total_bytes += result.bytes_written;
                 self.progress.current_table_rows = total_rows;
 
                 // Periodic checkpoint
@@ -962,7 +826,7 @@ impl PostgresOrchestrator {
                         table = %table,
                         rows = total_rows,
                         bytes = total_bytes,
-                        "Snapshot progress (DatabaseEvent mode)"
+                        "Snapshot progress"
                     );
                     self.save_progress().await?;
                     last_checkpoint = Instant::now();
@@ -971,31 +835,25 @@ impl PostgresOrchestrator {
 
             // Check for shutdown
             if *self.shutdown_rx.borrow() {
-                // Write remaining batch before exiting
+                // Send remaining batch before exiting
                 if !batch.is_empty() {
-                    let _ = self.send_events_batch(batch.clone()).await;
-                    let _ = self.target.write_database_events_batch(table, batch).await;
+                    let _ = self.send_events_batch(batch).await;
                 }
                 warn!(table = %table, rows = total_rows, "Shutdown during snapshot");
                 return Ok(());
             }
         }
 
-        // Write remaining events
+        // Send remaining events
         if !batch.is_empty() {
-            // Send to producer if configured
-            self.send_events_batch(batch.clone()).await?;
-
-            let result = self.target.write_database_events_batch(table, batch).await?;
-            total_rows += result.rows_written;
-            total_bytes += result.bytes_written;
+            self.send_events_batch(batch).await?;
         }
 
         info!(
             table = %table,
             rows = total_rows,
             bytes = total_bytes,
-            "Table snapshot completed (DatabaseEvent mode)"
+            "Table snapshot completed"
         );
 
         Ok(())
@@ -1085,30 +943,17 @@ impl PostgresOrchestrator {
                                 _ => {}
                             }
 
-                            // Send to producer if configured (convert to DatabaseEvent)
-                            if self.producer.is_some() {
-                                let db_event = Self::change_event_to_database_event(&event);
-                                // Send individual events immediately (CDC is real-time)
-                                if let Err(e) = self.send_events_batch(vec![db_event]).await {
-                                    warn!(
-                                        error = %e,
-                                        table = %event.table,
-                                        op = %event.operation,
-                                        "Failed to send CDC event to producer (continuing)"
-                                    );
-                                    // Continue processing - we don't want producer errors to stop CDC
-                                }
-                            }
-
-                            // Apply the change to local target
-                            if let Err(e) = self.target.apply_change(&event).await {
-                                error!(
+                            // Send to producer (convert to DatabaseEvent)
+                            let db_event = Self::change_event_to_database_event(&event);
+                            // Send individual events immediately (CDC is real-time)
+                            if let Err(e) = self.send_events_batch(vec![db_event]).await {
+                                warn!(
                                     error = %e,
                                     table = %event.table,
                                     op = %event.operation,
-                                    "Failed to apply change event"
+                                    "Failed to send CDC event to producer (continuing)"
                                 );
-                                // TODO: Send to DLQ
+                                // Continue processing - we don't want producer errors to stop CDC
                             }
 
                             // Update position and metrics
@@ -1206,9 +1051,9 @@ impl PostgresOrchestrator {
         Ok(filtered)
     }
 
-    /// Save progress to target database.
+    /// Save progress to checkpoint file.
     async fn save_progress(&mut self) -> Result<()> {
         self.progress.timestamp = std::time::SystemTime::now();
-        self.target.save_progress(&self.progress).await
+        progress::save_progress(&self.checkpoint_path, &self.progress)
     }
 }

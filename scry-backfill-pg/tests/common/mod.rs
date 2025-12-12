@@ -7,7 +7,7 @@
 //! - Test data generation utilities
 //! - Cleanup utilities
 
-use scry_backfill_core::config::{SourceConfig, TargetConfig, WalMonitorConfig};
+use scry_backfill_core::config::{SourceConfig, WalMonitorConfig};
 use std::sync::Arc;
 use testcontainers::clients::Cli;
 use testcontainers::Container;
@@ -110,20 +110,6 @@ impl<'a> PostgresContainer<'a> {
             replication_slot: "test_slot".to_string(),
             publication_name: "test_pub".to_string(),
             connect_timeout_secs: 30,
-        }
-    }
-
-    /// Create a TargetConfig for this container.
-    pub fn target_config(&self) -> TargetConfig {
-        TargetConfig {
-            host: self.host.clone(),
-            port: self.port,
-            database: TEST_DATABASE.to_string(),
-            user: TEST_USER.to_string(),
-            password: Some(TEST_PASSWORD.to_string()),
-            ssl_mode: scry_backfill_core::config::SslMode::Disable,
-            connect_timeout_secs: 30,
-            pool_size: 4,
         }
     }
 
@@ -251,20 +237,6 @@ impl<'a> CdcPostgresContainer<'a> {
             replication_slot: format!("test_slot_{}", uuid::Uuid::new_v4().to_string().replace("-", "")[..8].to_string()),
             publication_name: format!("test_pub_{}", uuid::Uuid::new_v4().to_string().replace("-", "")[..8].to_string()),
             connect_timeout_secs: 30,
-        }
-    }
-
-    /// Create a TargetConfig for this container.
-    pub fn target_config(&self) -> TargetConfig {
-        TargetConfig {
-            host: self.host.clone(),
-            port: self.port,
-            database: TEST_DATABASE.to_string(),
-            user: TEST_USER.to_string(),
-            password: Some(TEST_PASSWORD.to_string()),
-            ssl_mode: scry_backfill_core::config::SslMode::Disable,
-            connect_timeout_secs: 30,
-            pool_size: 4,
         }
     }
 

@@ -2,11 +2,10 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use scry_backfill_core::config::{SourceConfig, TargetConfig};
-use scry_backfill_core::protocol::{BackfillProtocol, SourceConnector, TargetWriter};
+use scry_backfill_core::config::SourceConfig;
+use scry_backfill_core::protocol::{BackfillProtocol, SourceConnector};
 
 use crate::source::PostgresSourceConnector;
-use crate::target::PostgresTargetWriter;
 
 /// PostgreSQL implementation of BackfillProtocol.
 pub struct PostgresBackfillProtocol;
@@ -39,10 +38,6 @@ impl BackfillProtocol for PostgresBackfillProtocol {
         config: &SourceConfig,
     ) -> Result<Box<dyn SourceConnector>> {
         Ok(Box::new(PostgresSourceConnector::new(config.clone())))
-    }
-
-    fn create_target_writer(&self, config: &TargetConfig) -> Result<Box<dyn TargetWriter>> {
-        Ok(Box::new(PostgresTargetWriter::new(config.clone())))
     }
 }
 

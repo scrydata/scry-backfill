@@ -1,6 +1,15 @@
 # scry-backfill
 
-Database replication system for creating test copies of production databases.
+Database replication system that streams PostgreSQL data to scry-platform for shadow database testing.
+
+## Architecture Overview
+
+```
+Source PostgreSQL → scry-backfill → Producer (HTTP/2)
+                                    └─→ scry-platform → Queue → CDC Processor → Shadow DB
+```
+
+Events are streamed via HTTP/2 to scry-platform using the FlatBuffers `DatabaseEventBatch` format.
 
 ## Quick Start
 
@@ -14,8 +23,8 @@ cargo build --release
 # Or with environment variables
 export SCRY_BACKFILL_SOURCE__HOST="prod-db.example.com"
 export SCRY_BACKFILL_SOURCE__PASSWORD="secret"
-export SCRY_BACKFILL_TARGET__HOST="test-db.example.com"
-export SCRY_BACKFILL_TARGET__PASSWORD="secret"
+export SCRY_BACKFILL_PRODUCER__SHADOW_ID="my-shadow-db"
+export SCRY_BACKFILL_PRODUCER__ENDPOINT="http://scry-platform:8080/events/cdc/binary"
 ./target/release/scry-backfill-pg
 ```
 
@@ -56,12 +65,13 @@ user = "replication_user"
 replication_slot = "scry_backfill"
 publication_name = "scry_backfill"
 
-[target]
-host = "test-db.example.com"
-port = 5432
-database = "test_copy"
-user = "admin"
-# password via env: SCRY_BACKFILL_TARGET__PASSWORD
+[producer]
+shadow_id = "my-shadow-db"  # Required - identifies the shadow instance
+endpoint = "http://scry-platform:8080/events/cdc/binary"
+# auth_token via env: SCRY_BACKFILL_PRODUCER__AUTH_TOKEN
+connect_timeout_secs = 30
+request_timeout_secs = 60
+max_retries = 3
 
 [rate_limiter]
 enabled = true
@@ -82,7 +92,7 @@ max_wal_bytes_critical = 53687091200  # 50 GB
 ```bash
 # Set passwords via environment
 export SCRY_BACKFILL_SOURCE__PASSWORD="prod_password"
-export SCRY_BACKFILL_TARGET__PASSWORD="test_password"
+export SCRY_BACKFILL_PRODUCER__SHADOW_ID="my-shadow"
 
 # Check connectivity first
 ./target/release/scry-backfill-pg check-connections
@@ -108,25 +118,22 @@ export SCRY_BACKFILL_TARGET__PASSWORD="test_password"
 The system logs structured events:
 
 ```
-INFO Starting PostgreSQL backfill orchestrator mode=Hybrid
+INFO Starting scry-backfill-pg mode=Hybrid source_host="prod-db" endpoint="http://scry-platform:8080"
+INFO Initializing producer for scry-platform endpoint="..." shadow_id="my-shadow"
 INFO Setting up replication...
 INFO Snapshot position captured position="0/16B9188"
 INFO Starting table snapshot table=public.users
 INFO Table snapshot completed table=public.users rows=50000 bytes=4500000
-INFO Snapshot complete, transitioning to CDC streaming from_lsn="0/16B9188" snapshot_tables=5
+INFO Snapshot complete, transitioning to CDC streaming from_lsn="0/16B9188"
 INFO Starting CDC streaming from="0/16B9188"
 INFO CDC checkpoint position="0/16BC000" events=1234 total_events=5678 transactions=45
 ```
-
-## Architecture
-
-- **scry-backfill-core**: Shared abstractions (traits, config, resilience, observability)
-- **scry-backfill-pg**: PostgreSQL implementation (logical replication, COPY snapshot, CDC streaming)
 
 ## Sister Repositories
 
 - `../scry` - Database proxy that captures query events
 - `../scry-protocol` - Shared event types and serialization (FlatBuffers)
+- `../scry-platform` - Platform that receives events and manages shadow databases
 
 ## Key Commands
 
@@ -155,21 +162,26 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 ### Core Infrastructure (Complete)
 - [x] Workspace setup
 - [x] Configuration system (12-factor, env vars, TOML file support)
-- [x] Core traits (BackfillProtocol, SourceConnector, TargetWriter)
+- [x] Core traits (BackfillProtocol, SourceConnector)
 - [x] Resilience layer (retry with exponential backoff, circuit breaker)
 - [x] Rate limiter (token bucket with dual row/byte limits)
 - [x] Observability (metrics with CDC-specific fields, health checks)
 - [x] CLI binary (validate-config, check-connections, slot-status, checkpoint, cleanup)
+- [x] File-based progress checkpoints (JSON format)
 
-### PostgreSQL Implementation (Complete)
+### PostgreSQL Source Implementation (Complete)
 - [x] Type system (`types.rs`) - OID constants, binary encode/decode for all major types
 - [x] pgoutput decoder (`pgoutput.rs`) - Full logical decoding protocol
 - [x] COPY binary decoder (`copy_decoder.rs`) - Streaming snapshot reads
-- [x] COPY binary writer (`copy_writer.rs`) - High-performance bulk writes
-- [x] DDL generation (`ddl.rs`) - CREATE TABLE, INSERT, UPDATE, DELETE, UPSERT
 - [x] Replication management (`replication.rs`) - Slot create/drop/status, CDC streaming
 - [x] Source connector (`source/mod.rs`) - snapshot_table(), start_cdc(), stop_cdc()
-- [x] Target writer (`target/mod.rs`) - write_batch(), apply_change(), ensure_table()
+
+### Producer / Event Streaming (Complete)
+- [x] HTTP/2 streaming client for scry-platform
+- [x] FlatBuffers `DatabaseEventBatch` serialization
+- [x] Control signals (DisableForeignKeys, EnableForeignKeys, SequenceSync)
+- [x] Retry with backoff on connection failures
+- [x] Shadow ID routing headers
 
 ### CDC Streaming (Complete)
 - [x] CDC client (`cdc_client.rs`) - PostgreSQL replication protocol implementation
@@ -181,9 +193,9 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 - [x] Transaction boundary preservation (Begin/Commit events)
 
 ### Orchestrator (Complete)
-- [x] Hybrid orchestrator - Wire up source/target with orchestration loop
+- [x] Hybrid orchestrator - Stream events to producer
 - [x] Graceful shutdown handling with checkpoint persistence
-- [x] Resume from checkpoint support
+- [x] Resume from file-based checkpoint
 - [x] Table filtering (include/exclude lists)
 - [x] Rate limiting integration
 - [x] WAL monitor integration with emergency shutdown on critical alerts
@@ -192,23 +204,7 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 - [x] FlatBuffers schema (`../scry-protocol/schema/database_event.fbs`)
 - [x] COPY decoder emits `DatabaseEvent`
 - [x] pgoutput decoder emits `DatabaseEvent`
-- [x] Target writer accepts `DatabaseEvent`
-- [x] Zero-copy binary passthrough for PG-to-PG replication
-
-### Integration Tests (Complete)
-- [x] Test infrastructure (`tests/common/mod.rs`) - PostgresContainer, CdcPostgresContainer
-- [x] Connection tests (`integration_connection.rs`)
-- [x] Type system tests (`integration_types.rs`)
-- [x] COPY protocol tests (`integration_copy.rs`)
-- [x] Target writer tests (`integration_target.rs`)
-- [x] Schema tests (`integration_schema.rs`)
-- [x] Replication tests (`integration_replication.rs`)
-- [x] End-to-end tests (`integration_e2e.rs`)
-- [x] CDC tests (`integration_cdc.rs`) - Slot creation, publication, streaming lifecycle
-- [x] WAL monitor tests (`integration_wal_monitor.rs`)
-
-### Remaining Work
-- [x] Prometheus metrics endpoint - HTTP server at `/metrics` (default: `0.0.0.0:9090`)
+- [x] Zero-copy binary passthrough for PostgreSQL types
 
 ## PostgreSQL Module Structure
 
@@ -217,17 +213,15 @@ scry-backfill-pg/src/
 ├── main.rs              # CLI entry point & PostgresOrchestrator
 ├── protocol.rs          # BackfillProtocol implementation
 ├── types.rs             # PostgreSQL type OIDs, binary encode/decode (~900 lines)
-├── source/
-│   ├── mod.rs           # PostgresSourceConnector implementation
-│   ├── cdc_client.rs    # CDC streaming client (replication protocol)
-│   ├── copy_decoder.rs  # COPY binary format streaming decoder
-│   ├── pgoutput.rs      # pgoutput logical decoding protocol decoder
-│   ├── replication.rs   # Replication slot management & stream
-│   └── wal_monitor.rs   # Background WAL retention monitoring
-└── target/
-    ├── mod.rs           # PostgresTargetWriter implementation
-    ├── copy_writer.rs   # COPY IN binary format writer
-    └── ddl.rs           # DDL generation utilities
+├── producer/
+│   └── stream.rs        # HTTP/2 streaming client for scry-platform
+└── source/
+    ├── mod.rs           # PostgresSourceConnector implementation
+    ├── cdc_client.rs    # CDC streaming client (replication protocol)
+    ├── copy_decoder.rs  # COPY binary format streaming decoder
+    ├── pgoutput.rs      # pgoutput logical decoding protocol decoder
+    ├── replication.rs   # Replication slot management & stream
+    └── wal_monitor.rs   # Background WAL retention monitoring
 ```
 
 ## Key Implementation Details
@@ -236,12 +230,14 @@ scry-backfill-pg/src/
 - Uses `COPY table TO STDOUT WITH (FORMAT binary)` for efficient bulk reads
 - Streaming decoder that yields rows as they arrive (no full table buffering)
 - Supports exported snapshots for consistency with replication slot
+- Events streamed to producer in batches
 
 ### CDC Streaming
 - Implements PostgreSQL replication protocol directly (no libpq dependency)
 - Handles XLogData and PrimaryKeepalive messages
 - Sends StandbyStatusUpdate feedback for LSN acknowledgment
 - Reconnection with backoff on stream errors
+- Events sent to producer in real-time
 
 ### WAL Retention Monitoring
 - Background task monitors `pg_wal_lsn_diff()` and disk usage via `sysinfo`
@@ -251,25 +247,22 @@ scry-backfill-pg/src/
 
 ### Type Handling
 - Binary format encode/decode for: bool, int2/4/8, float4/8, text, bytea, uuid, json/jsonb, timestamp, timestamptz, date, numeric, arrays
-- Zero-copy binary passthrough for all PostgreSQL types in COPY path
+- Zero-copy binary passthrough for all PostgreSQL types
 - TOAST unchanged values handled correctly in CDC UPDATE operations
 
-### Bulk Writes
-- Uses `COPY table FROM STDIN WITH (FORMAT binary)` for maximum performance
-- Buffered writes with configurable flush threshold
-- 5-10x faster than individual INSERT statements
-
-### CDC Apply
-- Transaction boundary preservation (BEGIN/COMMIT wrapping)
-- Prepared statement pattern for INSERT/UPDATE/DELETE
-- Primary key-based row identification for UPDATE/DELETE
+### Progress Checkpoints
+- File-based JSON checkpoints (default: `.scry-backfill/checkpoint.json`)
+- Atomic writes (temp file + rename)
+- Tracks: state, completed tables, last LSN position, CDC event counts
 
 ## Configuration
 
 Environment variables use `SCRY_BACKFILL_` prefix with `__` for nesting:
 - `SCRY_BACKFILL_SOURCE__HOST` - Source database host
 - `SCRY_BACKFILL_SOURCE__PASSWORD` - Source database password (secret)
-- `SCRY_BACKFILL_TARGET__HOST` - Target database host
+- `SCRY_BACKFILL_PRODUCER__SHADOW_ID` - Shadow instance ID (required)
+- `SCRY_BACKFILL_PRODUCER__ENDPOINT` - Platform endpoint URL
+- `SCRY_BACKFILL_PRODUCER__AUTH_TOKEN` - Optional auth token
 - `SCRY_BACKFILL_BACKFILL__MODE` - Operation mode (snapshot, cdc, hybrid)
 - `SCRY_BACKFILL_RATE_LIMITER__MAX_ROWS_PER_SECOND` - Rate limit
 - `SCRY_BACKFILL_WAL_MONITOR__ENABLED` - Enable WAL monitoring
@@ -278,7 +271,7 @@ Environment variables use `SCRY_BACKFILL_` prefix with `__` for nesting:
 
 ## Testing
 
-- **Unit tests**: `cargo test --workspace` (57+ tests, no Docker, <1s)
+- **Unit tests**: `cargo test --workspace` (48+ tests, no Docker, <1s)
 - **Integration tests**: `cargo test --workspace -- --include-ignored` (requires Docker)
 - **Coverage target**: 70%+
 
@@ -288,11 +281,10 @@ scry-backfill-pg/tests/
 ├── common/mod.rs             # Test infrastructure (PostgresContainer, CdcPostgresContainer)
 ├── integration_connection.rs # Connection lifecycle, concurrent connections
 ├── integration_types.rs      # All PostgreSQL types end-to-end
-├── integration_copy.rs       # COPY binary protocol read/write
-├── integration_target.rs     # Target writer operations, transactions
+├── integration_copy.rs       # COPY binary protocol reads
 ├── integration_schema.rs     # Foreign keys, constraints, indexes
 ├── integration_replication.rs # Replication slot management
-├── integration_e2e.rs        # Full end-to-end snapshot workflows
+├── integration_e2e.rs        # Full snapshot workflows
 ├── integration_cdc.rs        # CDC streaming tests
 └── integration_wal_monitor.rs # WAL monitor tests
 ```
@@ -309,13 +301,6 @@ scry-backfill-pg/tests/
 ### Logical Replication Requirements
 - **wal_level=logical**: PostgreSQL must be configured with `wal_level=logical`
 - **Permissions**: User needs REPLICATION attribute and SELECT on tables
-
-### Schema Handling Caveats
-- **Sequences**: Created but values not synchronized (use `setval()` after snapshot)
-- **Partitioned tables**: Parent table only, partitions handled separately
-- **Materialized views**: Not replicated (must be refreshed on target)
-- **Triggers**: Disabled during COPY, must be re-enabled
-- **Row-level security**: Policies not replicated
 
 ### Unsupported Types
 - **Large objects**: `OID` references to pg_largeobject

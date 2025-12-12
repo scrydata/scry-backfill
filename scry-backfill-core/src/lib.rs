@@ -12,11 +12,11 @@
 pub mod config;
 pub mod event_receiver;
 pub mod observability;
-pub mod orchestrator;
+pub mod progress;
 pub mod protocol;
 pub mod rate_limiter;
 pub mod resilience;
 
 pub use config::Config;
-pub use protocol::{BackfillProtocol, SourceConnector, TargetWriter};
+pub use protocol::{BackfillProtocol, SourceConnector};
 pub use resilience::{CircuitBreaker, RetryStrategy};

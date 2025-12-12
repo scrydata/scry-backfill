@@ -3,15 +3,13 @@
 //! These tests verify:
 //! - Basic connectivity to PostgreSQL
 //! - Source connector lifecycle
-//! - Target writer lifecycle
 //! - Connection error handling
 
 mod common;
 
 use common::{get_docker, sql, test_data, PostgresContainer};
-use scry_backfill_core::protocol::{SourceConnector, TargetWriter};
+use scry_backfill_core::protocol::SourceConnector;
 use scry_backfill_pg::source::PostgresSourceConnector;
-use scry_backfill_pg::target::PostgresTargetWriter;
 
 /// Test basic PostgreSQL connectivity.
 #[tokio::test]
@@ -53,29 +51,6 @@ async fn test_source_connector_lifecycle() {
     // Disconnect
     connector.disconnect().await.expect("Should disconnect");
     assert!(!connector.is_connected());
-}
-
-/// Test target writer connect/disconnect lifecycle.
-#[tokio::test]
-#[ignore] // Requires Docker
-async fn test_target_writer_lifecycle() {
-    let docker = get_docker().await;
-    let pg = PostgresContainer::start(&docker);
-    pg.wait_ready().await.expect("PostgreSQL should become ready");
-
-    let config = pg.target_config();
-    let mut writer = PostgresTargetWriter::new(config);
-
-    // Initially not connected
-    assert!(!writer.is_connected());
-
-    // Connect
-    writer.connect().await.expect("Should connect");
-    assert!(writer.is_connected());
-
-    // Disconnect
-    writer.disconnect().await.expect("Should disconnect");
-    assert!(!writer.is_connected());
 }
 
 /// Test source connector operations when connected.
@@ -223,28 +198,23 @@ async fn test_concurrent_connections() {
     let pg = PostgresContainer::start(&docker);
     pg.wait_ready().await.expect("PostgreSQL should become ready");
 
-    // Create multiple connectors
+    // Create multiple source connectors
     let source_config = pg.source_config();
-    let target_config = pg.target_config();
 
     let mut source1 = PostgresSourceConnector::new(source_config.clone());
     let mut source2 = PostgresSourceConnector::new(source_config);
-    let mut target = PostgresTargetWriter::new(target_config);
 
     // Connect all concurrently
-    let (r1, r2, r3) = tokio::join!(
+    let (r1, r2) = tokio::join!(
         source1.connect(),
-        source2.connect(),
-        target.connect()
+        source2.connect()
     );
 
     r1.expect("Source 1 should connect");
     r2.expect("Source 2 should connect");
-    r3.expect("Target should connect");
 
     assert!(source1.is_connected());
     assert!(source2.is_connected());
-    assert!(target.is_connected());
 
     // Perform operations concurrently
     let (t1, t2) = tokio::join!(
@@ -258,5 +228,4 @@ async fn test_concurrent_connections() {
     // Disconnect all
     let _ = source1.disconnect().await;
     let _ = source2.disconnect().await;
-    let _ = target.disconnect().await;
 }

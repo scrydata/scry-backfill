@@ -2,18 +2,17 @@
 //!
 //! This module provides PostgreSQL-specific implementations of the core backfill traits:
 //! - [`source::PostgresSourceConnector`] - Reads data from PostgreSQL via COPY and logical replication
-//! - [`target::PostgresTargetWriter`] - Writes data to PostgreSQL via COPY and DML
+//!
+//! Events are streamed to scry-platform via the producer module.
 //!
 //! ## Module Structure
 //!
 //! - `source` - Source connector for reading from PostgreSQL
-//! - `target` - Target writer for writing to PostgreSQL
 //! - `types` - PostgreSQL type OID constants and binary encoding/decoding
-//! - `protocol` - BackfillProtocol implementation (stub)
-//! - `producer` - HTTP/2 streaming client for test receiver
+//! - `protocol` - BackfillProtocol implementation
+//! - `producer` - HTTP/2 streaming client for scry-platform
 
 pub mod producer;
 pub mod protocol;
 pub mod source;
-pub mod target;
 pub mod types;

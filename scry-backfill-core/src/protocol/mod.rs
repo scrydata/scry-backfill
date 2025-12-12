@@ -14,7 +14,7 @@ pub use types::*;
 /// Protocol-specific implementation for backfill operations.
 ///
 /// This trait follows the pattern from scry's Protocol trait,
-/// providing factory methods for creating connectors and writers.
+/// providing factory methods for creating source connectors.
 #[async_trait]
 pub trait BackfillProtocol: Send + Sync + 'static {
     /// Protocol name (e.g., "postgres", "mysql").
@@ -28,12 +28,6 @@ pub trait BackfillProtocol: Send + Sync + 'static {
         &self,
         config: &crate::config::SourceConfig,
     ) -> Result<Box<dyn SourceConnector>>;
-
-    /// Create a target writer for writing to the target database.
-    fn create_target_writer(
-        &self,
-        config: &crate::config::TargetConfig,
-    ) -> Result<Box<dyn TargetWriter>>;
 }
 
 /// Row stream type alias.
@@ -85,52 +79,11 @@ pub trait SourceConnector: Send + Sync {
     async fn cleanup_replication(&mut self) -> Result<()>;
 }
 
-/// Target database writer for applying changes.
-#[async_trait]
-pub trait TargetWriter: Send + Sync {
-    /// Connect to the target database.
-    async fn connect(&mut self) -> Result<()>;
-
-    /// Disconnect from the target database.
-    async fn disconnect(&mut self) -> Result<()>;
-
-    /// Check if connected.
-    fn is_connected(&self) -> bool;
-
-    /// Write a batch of rows during snapshot.
-    async fn write_batch(&mut self, table: &TableRef, rows: Vec<Row>) -> Result<WriteResult>;
-
-    /// Apply a single change event (INSERT, UPDATE, DELETE).
-    async fn apply_change(&mut self, event: &ChangeEvent) -> Result<()>;
-
-    /// Apply a batch of change events.
-    async fn apply_changes(&mut self, events: Vec<ChangeEvent>) -> Result<WriteResult>;
-
-    /// Save progress/checkpoint to enable resume.
-    async fn save_progress(&mut self, progress: &Progress) -> Result<()>;
-
-    /// Load the last saved progress.
-    async fn load_progress(&self) -> Result<Option<Progress>>;
-
-    /// Begin a transaction.
-    async fn begin_transaction(&mut self) -> Result<()>;
-
-    /// Commit the current transaction.
-    async fn commit_transaction(&mut self) -> Result<()>;
-
-    /// Rollback the current transaction.
-    async fn rollback_transaction(&mut self) -> Result<()>;
-
-    /// Ensure target table exists with matching schema.
-    async fn ensure_table(&mut self, metadata: &TableMetadata) -> Result<()>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Basic compile-time checks that traits are object-safe
     fn _assert_source_connector_object_safe(_: &dyn SourceConnector) {}
-    fn _assert_target_writer_object_safe(_: &dyn TargetWriter) {}
     fn _assert_backfill_protocol_object_safe(_: &dyn BackfillProtocol) {}
 }
