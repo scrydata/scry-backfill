@@ -985,6 +985,9 @@ impl TargetWriter for PostgresTargetWriter {
     }
 
     async fn save_progress(&mut self, progress: &Progress) -> Result<()> {
+        // Ensure the progress table exists before saving
+        self.ensure_progress_table().await?;
+
         let client = self.client.read().await;
         let client = client
             .as_ref()
@@ -1014,6 +1017,9 @@ impl TargetWriter for PostgresTargetWriter {
     }
 
     async fn load_progress(&self) -> Result<Option<Progress>> {
+        // Ensure the progress table exists before trying to load
+        self.ensure_progress_table().await?;
+
         let client = self.client.read().await;
         let client = client
             .as_ref()
@@ -1024,25 +1030,8 @@ impl TargetWriter for PostgresTargetWriter {
                 "SELECT progress_data::text FROM _scry_backfill_progress WHERE id = 1",
                 &[],
             )
-            .await;
-
-        // Handle "relation does not exist" error gracefully - table will be created later
-        let result = match result {
-            Ok(r) => r,
-            Err(e) => {
-                // Check if this is a "relation does not exist" error (SQLSTATE 42P01)
-                if let Some(db_err) = e.as_db_error() {
-                    if db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_TABLE {
-                        debug!(
-                            "Progress table does not exist yet (first run), \
-                             will be created on first ensure_table() call"
-                        );
-                        return Ok(None);
-                    }
-                }
-                return Err(e).context("Failed to load progress");
-            }
-        };
+            .await
+            .context("Failed to query progress table")?;
 
         match result {
             Some(row) => {

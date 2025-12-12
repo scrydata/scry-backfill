@@ -45,6 +45,9 @@ pub struct Config {
 
     /// Observability configuration
     pub observability: ObservabilityConfig,
+
+    /// Producer configuration for streaming to scry-platform
+    pub producer: ProducerSettings,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             resilience: ResilienceConfig::default(),
             dlq: DlqConfig::default(),
             observability: ObservabilityConfig::default(),
+            producer: ProducerSettings::default(),
         }
     }
 }
@@ -98,6 +102,10 @@ impl Config {
             .set_default("event_receiver.listen_address", "0.0.0.0:8080")?
             .set_default("event_receiver.http2_only", true)?
             .set_default("event_receiver.max_body_size", 10_485_760i64)?
+            .set_default("producer.endpoint", "http://localhost:8080/events/cdc/binary")?
+            .set_default("producer.connect_timeout_secs", 10)?
+            .set_default("producer.request_timeout_secs", 30)?
+            .set_default("producer.max_retries", 3)?
             .set_default("resilience.retry_enabled", true)?
             .set_default("resilience.retry_max_attempts", 3)?
             .set_default("resilience.retry_initial_backoff_ms", 50)?
@@ -479,6 +487,46 @@ impl Default for EventReceiverConfig {
         }
     }
 }
+
+  /// Producer configuration for streaming events to scry-platform.
+  ///
+  /// When `shadow_id` is set, the producer is activated and streams
+  /// database events to the configured endpoint.
+  #[derive(Debug, Clone, Serialize, Deserialize)]
+  #[serde(default)]
+  pub struct ProducerSettings {
+      /// Shadow instance ID. Setting this activates the producer.
+      pub shadow_id: Option<String>,
+
+      /// Endpoint URL for the receiver (e.g., "http://scry-platform:8080/events/cdc/binary")
+      pub endpoint: String,
+
+      /// Auth token for receiver authentication
+      #[serde(skip_serializing)]
+      pub auth_token: Option<String>,
+
+      /// Connection timeout in seconds
+      pub connect_timeout_secs: u64,
+
+      /// Request timeout in seconds
+      pub request_timeout_secs: u64,
+
+      /// Maximum retry attempts for failed requests
+      pub max_retries: u32,
+  }
+
+  impl Default for ProducerSettings {
+      fn default() -> Self {
+          Self {
+              shadow_id: None,
+              endpoint: "http://localhost:8080/events/cdc/binary".to_string(),
+              auth_token: None,
+              connect_timeout_secs: 10,
+              request_timeout_secs: 30,
+              max_retries: 3,
+          }
+      }
+  }
 
 /// Resilience configuration (retry and circuit breaker).
 #[derive(Debug, Clone, Serialize, Deserialize)]

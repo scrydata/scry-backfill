@@ -94,9 +94,21 @@ impl ProducerConfig {
         self
     }
 
+    /// Set the authentication token from an optional value.
+    pub fn with_auth_token_opt(mut self, token: Option<&str>) -> Self {
+        self.auth_token = token.map(|t| t.to_string());
+        self
+    }
+
     /// Set the shadow ID for routing events.
     pub fn with_shadow_id(mut self, shadow_id: &str) -> Self {
         self.shadow_id = Some(shadow_id.to_string());
+        self
+    }
+
+    /// Set the shadow ID from an optional value.
+    pub fn with_shadow_id_opt(mut self, shadow_id: Option<&str>) -> Self {
+        self.shadow_id = shadow_id.map(|s| s.to_string());
         self
     }
 
@@ -111,11 +123,18 @@ impl ProducerConfig {
         self.request_timeout_secs = secs;
         self
     }
+
+    /// Set the max retries.
+    pub fn with_max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
+        self
+    }
 }
 
 impl Default for ProducerConfig {
     fn default() -> Self {
-        Self::new("http://localhost:8080")
+        // Default URL includes full path for CDC binary endpoint
+        Self::new("http://localhost:8080/events/cdc/binary")
     }
 }
 
@@ -220,10 +239,12 @@ impl StreamProducer {
 
     /// Create a stream handle for sending batches.
     ///
-    /// The stream uses the `/stream` endpoint for batch submissions.
+    /// The stream uses the endpoint URL as configured (should include full path).
     /// HTTP/2 connection reuse makes sequential calls efficient.
     pub async fn connect(&self) -> Result<ProducerStream, ProducerError> {
-        let uri: Uri = format!("{}/events", self.config.url)
+        // Use the URL as-is - it should be the full endpoint URL including path
+        // e.g., "http://scry-platform:8080/events/cdc/binary"
+        let uri: Uri = self.config.url
             .parse()
             .map_err(|e| ProducerError::ConnectionFailed(format!("Invalid URL: {}", e)))?;
 
@@ -404,7 +425,7 @@ mod tests {
     #[test]
     fn test_producer_config_default() {
         let config = ProducerConfig::default();
-        assert_eq!(config.url, "http://localhost:8080");
+        assert_eq!(config.url, "http://localhost:8080/events/cdc/binary");
         assert!(config.auth_token.is_none());
     }
 

@@ -141,7 +141,7 @@ fn run_backfill(config: Config) -> Result<()> {
         });
 
         // Create and run orchestrator
-        let mut orchestrator = PostgresOrchestrator::new(config, shutdown_rx);
+        let mut orchestrator = PostgresOrchestrator::new(config, shutdown_rx)?;
         orchestrator.run().await
     })
 }
@@ -310,13 +310,36 @@ struct PostgresOrchestrator {
 
 impl PostgresOrchestrator {
     /// Create a new PostgreSQL orchestrator.
-    fn new(config: Config, shutdown_rx: watch::Receiver<bool>) -> Self {
+    ///
+    /// If producer is enabled in config, initializes the producer for streaming
+    /// events to scry-platform.
+    fn new(config: Config, shutdown_rx: watch::Receiver<bool>) -> Result<Self> {
         let source = PostgresSourceConnector::new(config.source.clone());
         let target = PostgresTargetWriter::new(config.target.clone());
         let rate_limiter = RateLimiter::new(config.rate_limiter.clone());
         let metrics = Arc::new(Metrics::new());
 
-        Self {
+        // Initialize producer if shadow_id is configured
+        let producer = if config.producer.shadow_id.is_some() {
+            info!(
+                endpoint = %config.producer.endpoint,
+                shadow_id = ?config.producer.shadow_id,
+                "Initializing producer for scry-platform"
+            );
+            let producer_config = ProducerConfig::new(&config.producer.endpoint)
+                .with_auth_token_opt(config.producer.auth_token.as_deref())
+                .with_shadow_id_opt(config.producer.shadow_id.as_deref())
+                .with_connect_timeout(config.producer.connect_timeout_secs)
+                .with_request_timeout(config.producer.request_timeout_secs)
+                .with_max_retries(config.producer.max_retries);
+            Some(StreamProducer::new(producer_config)
+                .map_err(|e| anyhow!("Failed to create producer: {}", e))?)
+        } else {
+            debug!("Producer not configured (no shadow_id)");
+            None
+        };
+
+        Ok(Self {
             config,
             source,
             target,
@@ -326,22 +349,10 @@ impl PostgresOrchestrator {
             shutdown_rx,
             wal_alert_rx: None,
             wal_monitor_handle: None,
-            producer: None,
+            producer,
             producer_stream: None,
             control_batch_seq: 0,
-        }
-    }
-
-    /// Configure a producer for streaming batches to a receiver.
-    ///
-    /// This enables sending control signals to scry-platform or similar receivers.
-    #[allow(dead_code)]
-    fn with_producer(mut self, producer_url: &str) -> Result<Self> {
-        let config = ProducerConfig::new(producer_url);
-        let producer = StreamProducer::new(config)
-            .map_err(|e| anyhow!("Failed to create producer: {}", e))?;
-        self.producer = Some(producer);
-        Ok(self)
+        })
     }
 
     /// Emit a control directive to the receiver.
@@ -397,6 +408,123 @@ impl PostgresOrchestrator {
         }
 
         Ok(())
+    }
+
+    /// Convert a Value to (TypeTag, bytes) for the producer.
+    fn value_to_proto(v: &scry_backfill_core::protocol::Value) -> (scry_protocol::database_event::TypeTag, Vec<u8>) {
+        use scry_backfill_core::protocol::Value;
+        use scry_protocol::database_event::TypeTag;
+
+        match v {
+            Value::Null => (TypeTag::Null, Vec::new()),
+            Value::Bool(b) => (TypeTag::Bool, vec![if *b { 1 } else { 0 }]),
+            Value::Int16(i) => (TypeTag::Int16, i.to_be_bytes().to_vec()),
+            Value::Int32(i) => (TypeTag::Int32, i.to_be_bytes().to_vec()),
+            Value::Int64(i) => (TypeTag::Int64, i.to_be_bytes().to_vec()),
+            Value::Float32(f) => (TypeTag::Float32, f.to_be_bytes().to_vec()),
+            Value::Float64(f) => (TypeTag::Float64, f.to_be_bytes().to_vec()),
+            Value::Text(s) => (TypeTag::Text, s.as_bytes().to_vec()),
+            Value::Bytes(b) => (TypeTag::Bytea, b.clone()),
+            Value::Json(s) => (TypeTag::Jsonb, s.as_bytes().to_vec()),
+            Value::Uuid(u) => (TypeTag::Uuid, u.as_bytes().to_vec()),
+            Value::Timestamp(t) => (TypeTag::Timestamp, t.to_be_bytes().to_vec()),
+            Value::Date(d) => (TypeTag::Date, d.to_be_bytes().to_vec()),
+            Value::Array(_) => (TypeTag::Array, serde_json::to_vec(v).unwrap_or_default()),
+        }
+    }
+
+    /// Convert a ChangeEvent to DatabaseEvent for sending to the producer.
+    fn change_event_to_database_event(event: &scry_backfill_core::protocol::ChangeEvent) -> DatabaseEvent {
+        use scry_backfill_core::protocol::ChangeOperation;
+        use scry_protocol::database_event::OperationType;
+        use scry_protocol::database_event::{Row as ProtoRow, ColumnValue};
+
+        let operation = match event.operation {
+            ChangeOperation::Insert => OperationType::Insert,
+            ChangeOperation::Update => OperationType::Update,
+            ChangeOperation::Delete => OperationType::Delete,
+            ChangeOperation::Begin => OperationType::Begin,
+            ChangeOperation::Commit => OperationType::Commit,
+        };
+
+        // Convert Row from scry-backfill-core format to scry-protocol format
+        let new_row = event.new_row.as_ref().map(|r| {
+            let values = r.values.iter().map(|v| {
+                if v.is_null() {
+                    ColumnValue::null()
+                } else {
+                    let (type_tag, data) = Self::value_to_proto(v);
+                    ColumnValue::from_pg_binary(type_tag, 0, data)
+                }
+            }).collect();
+            ProtoRow::new(values)
+        });
+
+        let old_row = event.old_row.as_ref().map(|r| {
+            let values = r.values.iter().map(|v| {
+                if v.is_null() {
+                    ColumnValue::null()
+                } else {
+                    let (type_tag, data) = Self::value_to_proto(v);
+                    ColumnValue::from_pg_binary(type_tag, 0, data)
+                }
+            }).collect();
+            ProtoRow::new(values)
+        });
+
+        let timestamp_us = event.timestamp
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+
+        DatabaseEvent {
+            event_id: None,
+            timestamp_us,
+            operation,
+            schema: event.table.schema.clone(),
+            table: event.table.name.clone(),
+            position: event.position.value,
+            transaction_id: event.transaction_id.unwrap_or(0),
+            new_row,
+            old_row,
+            columns: event.columns.clone(),
+            relation_meta: None,
+        }
+    }
+
+    /// Send a batch of DatabaseEvents via the producer.
+    ///
+    /// This is used to stream snapshot and CDC events to scry-platform.
+    /// Returns the number of events sent.
+    async fn send_events_batch(&mut self, events: Vec<DatabaseEvent>) -> Result<usize> {
+        let count = events.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let Some(ref producer) = self.producer else {
+            return Ok(0);
+        };
+
+        // Build the batch
+        let batch = DatabaseEventBatch::with_events(events)
+            .with_batch_seq(self.control_batch_seq)
+            .with_source_id("scry-backfill");
+        self.control_batch_seq += 1;
+
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
+
+        if let Some(ref mut stream) = self.producer_stream {
+            producer.send_batch_with_retry(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send event batch: {}", e))?;
+        }
+
+        debug!(batch_seq = batch.batch_seq, event_count = count, "Sent event batch to producer");
+        Ok(count)
     }
 
     /// Start the WAL monitor background task.
@@ -631,7 +759,12 @@ impl PostgresOrchestrator {
             self.progress.current_table_rows = 0;
             self.save_progress().await?;
 
-            self.snapshot_table(&table).await?;
+            // Use DatabaseEvent mode when producer is enabled (needed for scry-platform)
+            if self.producer.is_some() {
+                self.snapshot_table_with_events(&table).await?;
+            } else {
+                self.snapshot_table(&table).await?;
+            }
 
             // Mark table as completed
             self.progress.completed_tables.push(table.clone());
@@ -813,6 +946,11 @@ impl PostgresOrchestrator {
             if batch.len() >= SNAPSHOT_BATCH_SIZE {
                 let batch_to_write =
                     std::mem::replace(&mut batch, Vec::with_capacity(SNAPSHOT_BATCH_SIZE));
+
+                // Send to producer if configured
+                self.send_events_batch(batch_to_write.clone()).await?;
+
+                // Write to local target
                 let result = self.target.write_database_events_batch(table, batch_to_write).await?;
                 total_rows += result.rows_written;
                 total_bytes += result.bytes_written;
@@ -835,6 +973,7 @@ impl PostgresOrchestrator {
             if *self.shutdown_rx.borrow() {
                 // Write remaining batch before exiting
                 if !batch.is_empty() {
+                    let _ = self.send_events_batch(batch.clone()).await;
                     let _ = self.target.write_database_events_batch(table, batch).await;
                 }
                 warn!(table = %table, rows = total_rows, "Shutdown during snapshot");
@@ -844,6 +983,9 @@ impl PostgresOrchestrator {
 
         // Write remaining events
         if !batch.is_empty() {
+            // Send to producer if configured
+            self.send_events_batch(batch.clone()).await?;
+
             let result = self.target.write_database_events_batch(table, batch).await?;
             total_rows += result.rows_written;
             total_bytes += result.bytes_written;
@@ -943,7 +1085,22 @@ impl PostgresOrchestrator {
                                 _ => {}
                             }
 
-                            // Apply the change
+                            // Send to producer if configured (convert to DatabaseEvent)
+                            if self.producer.is_some() {
+                                let db_event = Self::change_event_to_database_event(&event);
+                                // Send individual events immediately (CDC is real-time)
+                                if let Err(e) = self.send_events_batch(vec![db_event]).await {
+                                    warn!(
+                                        error = %e,
+                                        table = %event.table,
+                                        op = %event.operation,
+                                        "Failed to send CDC event to producer (continuing)"
+                                    );
+                                    // Continue processing - we don't want producer errors to stop CDC
+                                }
+                            }
+
+                            // Apply the change to local target
                             if let Err(e) = self.target.apply_change(&event).await {
                                 error!(
                                     error = %e,
