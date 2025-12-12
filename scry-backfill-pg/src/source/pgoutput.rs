@@ -24,8 +24,7 @@ use scry_backfill_core::protocol::{
     ChangeEvent, ChangeOperation, ReplicationPosition, Row, TableRef, Value,
 };
 use scry_protocol::database_event::{
-    ColumnMeta, ColumnValue, DatabaseEvent, DatabaseEventBuilder, OperationType,
-    RelationMeta, ReplicaIdentity as DbReplicaIdentity, Row as DbRow,
+    ColumnValue, DatabaseEvent, DatabaseEventBuilder, OperationType, Row as DbRow,
 };
 
 use crate::types::{decode_pg_binary, oid, parse_pg_text};
@@ -734,37 +733,6 @@ impl PgOutputDecoder {
             Ok(None) => ColumnValue::null(), // NULL value
             Err(_) => ColumnValue::null(),
         }
-    }
-
-    /// Build RelationMeta from cached relation info.
-    fn build_relation_meta(&self, rel_id: u32) -> Result<RelationMeta> {
-        let rel = self.get_relation(rel_id)?;
-
-        let columns: Vec<ColumnMeta> = rel
-            .columns
-            .iter()
-            .map(|c| ColumnMeta {
-                name: c.name.clone(),
-                type_oid: c.type_oid,
-                type_modifier: c.type_modifier,
-                is_key: c.is_key(),
-            })
-            .collect();
-
-        let replica_identity = match rel.replica_identity {
-            ReplicaIdentity::Default => DbReplicaIdentity::Default,
-            ReplicaIdentity::Nothing => DbReplicaIdentity::Nothing,
-            ReplicaIdentity::Full => DbReplicaIdentity::Full,
-            ReplicaIdentity::Index => DbReplicaIdentity::Index,
-        };
-
-        Ok(RelationMeta {
-            rel_id,
-            schema: rel.schema.clone(),
-            table: rel.name.clone(),
-            columns,
-            replica_identity,
-        })
     }
 
     /// Get current timestamp as microseconds since Unix epoch.

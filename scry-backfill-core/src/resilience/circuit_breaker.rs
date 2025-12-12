@@ -270,21 +270,6 @@ impl CircuitBreaker {
     }
 }
 
-/// Error returned when circuit is open.
-#[derive(Debug, Clone)]
-pub struct CircuitOpenError {
-    /// Name of the circuit.
-    pub circuit_name: String,
-}
-
-impl std::fmt::Display for CircuitOpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Circuit breaker '{}' is open", self.circuit_name)
-    }
-}
-
-impl std::error::Error for CircuitOpenError {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

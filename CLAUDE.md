@@ -115,18 +115,31 @@ export SCRY_BACKFILL_PRODUCER__SHADOW_ID="my-shadow"
 
 ### 4. Monitor Progress
 
-The system logs structured events:
+The system logs structured events with clear phase transitions:
 
 ```
-INFO Starting scry-backfill-pg mode=Hybrid source_host="prod-db" endpoint="http://scry-platform:8080"
-INFO Initializing producer for scry-platform endpoint="..." shadow_id="my-shadow"
+INFO Starting scry-backfill-pg mode=Hybrid source_host="prod-db" shadow_id="my-shadow"
+INFO === Starting Fresh Backfill ===
+INFO   1. Schema/DDL extraction
+INFO   2. Snapshot tables (FK constraints disabled)
+INFO   3. Re-enable FK constraints
+INFO   4. CDC streaming
 INFO Setting up replication...
 INFO Snapshot position captured position="0/16B9188"
+INFO === PHASE: Schema/DDL Extraction ===
+INFO Extracting DDL... category="Schema"
+INFO Sending DDL statements category="Schema" count=2
+INFO Extracting DDL... category="Table"
+INFO Sending DDL statements category="Table" count=15
+INFO === Schema/DDL extraction complete ===
+INFO === PHASE: Snapshot ===
+INFO Disabling foreign key constraints...
 INFO Starting table snapshot table=public.users
-INFO Table snapshot completed table=public.users rows=50000 bytes=4500000
-INFO Snapshot complete, transitioning to CDC streaming from_lsn="0/16B9188"
-INFO Starting CDC streaming from="0/16B9188"
-INFO CDC checkpoint position="0/16BC000" events=1234 total_events=5678 transactions=45
+INFO Table snapshot completed table=public.users rows=50000
+INFO Re-enabling foreign key constraints...
+INFO === Snapshot complete, transitioning to CDC streaming ===
+INFO === PHASE: CDC Streaming from 0/16B9188 ===
+INFO CDC checkpoint position="0/16BC000" events=1234 transactions=45
 ```
 
 ## Sister Repositories
@@ -194,11 +207,13 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info
 
 ### Orchestrator (Complete)
 - [x] Hybrid orchestrator - Stream events to producer
+- [x] DDL/Schema extraction phase (schemas, types, sequences, tables, indexes, constraints, FKs, triggers, views)
 - [x] Graceful shutdown handling with checkpoint persistence
-- [x] Resume from file-based checkpoint
+- [x] Resume from file-based checkpoint with DDL category tracking
 - [x] Table filtering (include/exclude lists)
 - [x] Rate limiting integration
 - [x] WAL monitor integration with emergency shutdown on critical alerts
+- [x] Clear phase transition logging
 
 ### Unified FlatBuffers Event Format (Complete)
 - [x] FlatBuffers schema (`../scry-protocol/schema/database_event.fbs`)
@@ -219,10 +234,51 @@ scry-backfill-pg/src/
     ├── mod.rs           # PostgresSourceConnector implementation
     ├── cdc_client.rs    # CDC streaming client (replication protocol)
     ├── copy_decoder.rs  # COPY binary format streaming decoder
+    ├── ddl_extractor.rs # DDL extraction from PostgreSQL system catalogs
     ├── pgoutput.rs      # pgoutput logical decoding protocol decoder
     ├── replication.rs   # Replication slot management & stream
     └── wal_monitor.rs   # Background WAL retention monitoring
 ```
+
+## Default Workflow (Hybrid Mode)
+
+When `shadow_id` is configured and the backfill runs in hybrid mode, the complete workflow is:
+
+```
+1. Setup replication (create slot + publication)
+2. Capture snapshot LSN position
+3. DDL/Schema extraction phase:
+   - Schemas (CREATE SCHEMA IF NOT EXISTS)
+   - Enum types (wrapped in exception handler)
+   - Sequences (CREATE SEQUENCE IF NOT EXISTS)
+   - Tables (CREATE TABLE IF NOT EXISTS with PKs)
+   - Indexes (CREATE INDEX IF NOT EXISTS)
+   - Constraints (check, unique via DO blocks)
+   - Foreign keys (via DO blocks - sent last)
+   - Triggers (DROP IF EXISTS + CREATE)
+   - Views (CREATE OR REPLACE)
+4. Emit DisableForeignKeys signal
+5. Snapshot all tables (COPY binary protocol)
+6. Emit SequenceSync signal
+7. Emit EnableForeignKeys signal
+8. Start CDC streaming from captured LSN
+```
+
+All DDL statements are idempotent and safe to replay on restart.
+
+### Durable Restart Support
+
+The checkpoint tracks progress at multiple levels:
+- `state`: Current phase (Idle, ExtractingSchema, Snapshotting, Streaming, Completed)
+- `ddl_phase_complete`: Whether DDL extraction finished
+- `ddl_categories_sent`: Which DDL categories have been transmitted
+- `completed_tables`: Tables fully snapshotted
+- `last_position`: LSN for CDC resume
+
+On restart:
+- If crashed during DDL: skip sent categories, re-send current category (idempotent)
+- If crashed during snapshot: skip DDL, skip completed tables, resume current table
+- If crashed during CDC: skip DDL + snapshot, resume from last LSN
 
 ## Key Implementation Details
 
@@ -253,7 +309,7 @@ scry-backfill-pg/src/
 ### Progress Checkpoints
 - File-based JSON checkpoints (default: `.scry-backfill/checkpoint.json`)
 - Atomic writes (temp file + rename)
-- Tracks: state, completed tables, last LSN position, CDC event counts
+- Tracks: state, DDL phase completion, DDL categories sent, completed tables, last LSN position, CDC event counts
 
 ## Configuration
 

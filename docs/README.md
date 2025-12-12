@@ -19,14 +19,13 @@ scry-backfill/
 ├── scry-backfill-core/     # Shared abstractions and patterns
 │   ├── config/             # Configuration management
 │   ├── protocol/           # Core traits and types
-│   ├── orchestrator/       # Backfill state machine
 │   ├── resilience/         # Retry and circuit breaker
 │   ├── rate_limiter/       # Token bucket implementation
 │   └── observability/      # Metrics and health checks
 │
 └── scry-backfill-pg/       # PostgreSQL implementation
-    ├── source/             # Source connector (COPY, CDC)
-    ├── target/             # Target writer (bulk writes, DML)
+    ├── source/             # Source connector (COPY, CDC, DDL)
+    ├── producer/           # HTTP/2 streaming to scry-platform
     └── types.rs            # PG type system
 ```
 
@@ -36,9 +35,9 @@ scry-backfill/
 
 - **[Architecture](architecture.md)** - System design, data flow, and core abstractions
   - Design principles
-  - Core traits (`BackfillProtocol`, `SourceConnector`, `TargetWriter`)
+  - Core traits (`BackfillProtocol`, `SourceConnector`)
   - Data types (`Value`, `Row`, `ChangeEvent`, `Progress`)
-  - Orchestrator state machine
+  - Producer streaming to scry-platform
 
 ### Implementation Details
 

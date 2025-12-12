@@ -33,12 +33,6 @@ pub enum ValidationError {
     #[error("Circuit breaker: success_threshold must be greater than 0")]
     ZeroSuccessThreshold,
 
-    #[error("DLQ: max_entries must be greater than 0")]
-    ZeroDlqEntries,
-
-    #[error("DLQ: max_size_bytes must be greater than 0")]
-    ZeroDlqSize,
-
     #[error("Source: host cannot be empty")]
     EmptySourceHost,
 
@@ -47,9 +41,6 @@ pub enum ValidationError {
 
     #[error("Producer: endpoint cannot be empty")]
     EmptyProducerEndpoint,
-
-    #[error("Event receiver: listen_address cannot be empty when enabled")]
-    EmptyListenAddress,
 
     #[error("Observability: metrics_server_address cannot be empty when metrics enabled")]
     EmptyMetricsAddress,
@@ -99,16 +90,6 @@ pub fn validate(config: &Config) -> Result<(), ValidationError> {
         }
     }
 
-    // DLQ validation
-    if config.dlq.enabled {
-        if config.dlq.max_entries == 0 {
-            return Err(ValidationError::ZeroDlqEntries);
-        }
-        if config.dlq.max_size_bytes == 0 {
-            return Err(ValidationError::ZeroDlqSize);
-        }
-    }
-
     // Source validation
     if config.source.host.is_empty() {
         return Err(ValidationError::EmptySourceHost);
@@ -122,11 +103,6 @@ pub fn validate(config: &Config) -> Result<(), ValidationError> {
     }
     if config.producer.endpoint.is_empty() {
         return Err(ValidationError::EmptyProducerEndpoint);
-    }
-
-    // Event receiver validation
-    if config.event_receiver.enabled && config.event_receiver.listen_address.is_empty() {
-        return Err(ValidationError::EmptyListenAddress);
     }
 
     // Observability validation

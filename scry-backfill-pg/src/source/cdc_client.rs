@@ -80,8 +80,6 @@ pub struct CdcClient {
     config: CdcClientConfig,
     /// TCP stream to PostgreSQL (in replication mode)
     stream: Option<TcpStream>,
-    /// Read buffer
-    read_buffer: BytesMut,
     /// pgoutput decoder
     decoder: PgOutputDecoder,
     /// Last received LSN
@@ -96,8 +94,6 @@ pub struct CdcClient {
     streaming: bool,
     /// Current replication position for events
     current_position: ReplicationPosition,
-    /// Pending events from last decode
-    pending_events: Vec<ChangeEvent>,
 }
 
 impl CdcClient {
@@ -106,7 +102,6 @@ impl CdcClient {
         Self {
             config,
             stream: None,
-            read_buffer: BytesMut::with_capacity(65536),
             decoder: PgOutputDecoder::new(),
             last_received_lsn: 0,
             last_processed_lsn: 0,
@@ -114,7 +109,6 @@ impl CdcClient {
             last_status_time: Instant::now(),
             streaming: false,
             current_position: ReplicationPosition::MIN,
-            pending_events: Vec::new(),
         }
     }
 

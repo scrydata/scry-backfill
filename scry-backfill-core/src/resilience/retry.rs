@@ -165,17 +165,6 @@ impl Default for RetryStrategy {
     }
 }
 
-/// Extension trait for easily retrying futures.
-pub trait Retryable<T, E> {
-    /// Retry this operation with the given strategy.
-    fn with_retry(
-        self,
-        strategy: &RetryStrategy,
-        operation_name: &str,
-        is_retryable: impl Fn(&E) -> bool,
-    ) -> impl Future<Output = Result<T, E>>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

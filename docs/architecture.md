@@ -6,11 +6,11 @@ This document describes the system architecture, core abstractions, and data flo
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│                          BackfillOrchestrator                              │
+│                          PostgresOrchestrator                              │
 │                                                                            │
 │  ┌──────────────┐    ┌───────────────┐    ┌──────────────────┐            │
-│  │SourceConnector│──>│  Rate Limiter │──>│  TargetWriter    │            │
-│  │  (Snapshot)   │   │ (Token Bucket)│   │  (COPY/DML)      │            │
+│  │SourceConnector│──>│  Rate Limiter │──>│  StreamProducer  │            │
+│  │  (Snapshot)   │   │ (Token Bucket)│   │  (HTTP/2)        │───> scry-platform
 │  └──────────────┘    └───────────────┘    └──────────────────┘            │
 │         │                                          │                       │
 │         │                                          │                       │
@@ -61,14 +61,10 @@ pub trait BackfillProtocol: Send + Sync + 'static {
         &self,
         config: &SourceConfig,
     ) -> Result<Box<dyn SourceConnector>>;
-
-    /// Create a target writer for writing to the target database
-    fn create_target_writer(
-        &self,
-        config: &TargetConfig,
-    ) -> Result<Box<dyn TargetWriter>>;
 }
 ```
+
+> **Note:** Events are streamed to scry-platform via HTTP/2 using the `StreamProducer` in the PostgreSQL implementation, rather than writing directly to a target database.
 
 ### SourceConnector
 
@@ -98,36 +94,28 @@ pub trait SourceConnector: Send + Sync {
 }
 ```
 
-### TargetWriter
+### StreamProducer
 
-Interface for writing to target databases:
+HTTP/2 client for streaming events to scry-platform:
 
 ```rust
-#[async_trait]
-pub trait TargetWriter: Send + Sync {
-    // Connection lifecycle
-    async fn connect(&mut self) -> Result<()>;
-    async fn disconnect(&mut self) -> Result<()>;
-    fn is_connected(&self) -> bool;
+pub struct StreamProducer {
+    client: reqwest::Client,
+    endpoint: String,
+    shadow_id: String,
+    batch_seq: AtomicU64,
+}
 
-    // Bulk operations (snapshot)
-    async fn write_batch(&mut self, table: &TableRef, rows: Vec<Row>) -> Result<WriteResult>;
+impl StreamProducer {
+    /// Send a batch of database events to the platform.
+    pub async fn send_batch(&self, batch: DatabaseEventBatch) -> Result<()>;
 
-    // CDC operations
-    async fn apply_change(&mut self, event: &ChangeEvent) -> Result<()>;
-    async fn apply_changes(&mut self, events: Vec<ChangeEvent>) -> Result<WriteResult>;
-
-    // Transaction control
-    async fn begin_transaction(&mut self) -> Result<()>;
-    async fn commit_transaction(&mut self) -> Result<()>;
-    async fn rollback_transaction(&mut self) -> Result<()>;
-
-    // Schema & progress
-    async fn ensure_table(&mut self, metadata: &TableMetadata) -> Result<()>;
-    async fn save_progress(&mut self, progress: &Progress) -> Result<()>;
-    async fn load_progress(&self) -> Result<Option<Progress>>;
+    /// Emit a control signal (DisableForeignKeys, EnableForeignKeys, SequenceSync).
+    pub async fn emit_control(&self, signal: ControlDirective) -> Result<()>;
 }
 ```
+
+Events are serialized using FlatBuffers (`DatabaseEventBatch`) and streamed to the configured scry-platform endpoint. The producer handles retries with exponential backoff.
 
 ## Core Types
 
@@ -280,30 +268,29 @@ The orchestrator tracks the current mode in metrics:
 
 ### Orchestrator Structure
 
+The PostgresOrchestrator manages the full hybrid workflow:
+
 ```rust
-pub struct BackfillOrchestrator<S, T>
-where
-    S: SourceConnector,
-    T: TargetWriter,
-{
+pub struct PostgresOrchestrator {
     config: Config,
-    source: S,
-    target: T,
+    source: PostgresSourceConnector,
+    producer: StreamProducer,
     rate_limiter: RateLimiter,
     progress: Progress,
     shutdown_rx: watch::Receiver<bool>,
+    wal_monitor_handle: Option<JoinHandle<()>>,
 }
 ```
 
-### Builder Pattern
+### Initialization
 
 ```rust
-let orchestrator = OrchestratorBuilder::new()
-    .config(config)
-    .source(source_connector)
-    .target(target_writer)
-    .shutdown(shutdown_rx)
-    .build()?;
+let orchestrator = PostgresOrchestrator::new(
+    config,
+    source_connector,
+    producer,
+    shutdown_rx,
+)?;
 
 orchestrator.run().await?;
 ```

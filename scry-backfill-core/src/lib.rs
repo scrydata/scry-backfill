@@ -10,7 +10,6 @@
 //! - Observability (metrics, health checks)
 
 pub mod config;
-pub mod event_receiver;
 pub mod observability;
 pub mod progress;
 pub mod protocol;

@@ -54,8 +54,6 @@ pub struct ReplicationStream {
     pending_events: Vec<ChangeEvent>,
     /// Current position for emitted events
     current_position: ReplicationPosition,
-    /// Source configuration
-    config: SourceConfig,
 }
 
 impl ReplicationStream {
@@ -87,7 +85,6 @@ impl ReplicationStream {
             running: true,
             pending_events: Vec::new(),
             current_position: from_position,
-            config: config.clone(),
         })
     }
 

@@ -152,46 +152,7 @@ impl SourceConnector for MySqlSourceConnector {
 }
 ```
 
-### Step 4: Implement TargetWriter
-
-```rust
-// scry-backfill-mysql/src/target.rs
-
-pub struct MySqlTargetWriter {
-    config: TargetConfig,
-    pool: Option<sqlx::MySqlPool>,
-    in_transaction: bool,
-}
-
-#[async_trait]
-impl TargetWriter for MySqlTargetWriter {
-    async fn write_batch(&mut self, table: &TableRef, rows: Vec<Row>) -> Result<WriteResult> {
-        // Use LOAD DATA INFILE or batch INSERT
-        // MySQL has 16MB packet limit by default
-        todo!()
-    }
-
-    async fn apply_change(&mut self, event: &ChangeEvent) -> Result<()> {
-        match event.operation {
-            ChangeOperation::Insert => {
-                // INSERT INTO ... VALUES (...)
-            }
-            ChangeOperation::Update => {
-                // UPDATE ... SET ... WHERE pk = ...
-            }
-            ChangeOperation::Delete => {
-                // DELETE FROM ... WHERE pk = ...
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    // Implement remaining methods...
-}
-```
-
-### Step 5: Implement BackfillProtocol
+### Step 4: Implement BackfillProtocol
 
 ```rust
 // scry-backfill-mysql/src/protocol.rs
@@ -210,14 +171,12 @@ impl BackfillProtocol for MySqlBackfillProtocol {
     fn create_source_connector(&self, config: &SourceConfig) -> Result<Box<dyn SourceConnector>> {
         Ok(Box::new(MySqlSourceConnector::new(config.clone())))
     }
-
-    fn create_target_writer(&self, config: &TargetConfig) -> Result<Box<dyn TargetWriter>> {
-        Ok(Box::new(MySqlTargetWriter::new(config.clone())))
-    }
 }
 ```
 
-### Step 6: Create CLI Binary
+> **Note:** The current architecture streams events to scry-platform via HTTP/2 using `StreamProducer`. If you need to write directly to a target database, you would create a custom orchestrator similar to `PostgresOrchestrator`.
+
+### Step 5: Create CLI Binary
 
 ```rust
 // scry-backfill-mysql/src/main.rs

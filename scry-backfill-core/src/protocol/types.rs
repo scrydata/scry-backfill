@@ -1,7 +1,7 @@
 //! Protocol types for database replication.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 /// Reference to a database table.
@@ -362,6 +362,24 @@ pub struct Progress {
     /// Total CDC transactions completed
     #[serde(default)]
     pub cdc_transactions_completed: u64,
+
+    // ---- DDL/Schema extraction fields ----
+
+    /// Whether DDL/schema phase has been completed
+    #[serde(default)]
+    pub ddl_phase_complete: bool,
+
+    /// DDL categories successfully sent (for resume)
+    #[serde(default)]
+    pub ddl_categories_sent: HashSet<String>,
+
+    /// Current DDL category being processed
+    #[serde(default)]
+    pub ddl_current_category: Option<String>,
+
+    /// Number of statements sent in current category (for progress display)
+    #[serde(default)]
+    pub ddl_current_category_sent: u64,
 }
 
 impl Progress {
@@ -381,6 +399,10 @@ impl Progress {
             server_timestamp: None,
             cdc_events_processed: 0,
             cdc_transactions_completed: 0,
+            ddl_phase_complete: false,
+            ddl_categories_sent: HashSet::new(),
+            ddl_current_category: None,
+            ddl_current_category_sent: 0,
         }
     }
 
@@ -423,6 +445,8 @@ impl Default for Progress {
 pub enum BackfillState {
     /// Not started.
     Idle,
+    /// Extracting and sending schema DDL.
+    ExtractingSchema,
     /// Performing initial snapshot.
     Snapshotting,
     /// Streaming CDC changes.
@@ -439,6 +463,7 @@ impl std::fmt::Display for BackfillState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Idle => write!(f, "idle"),
+            Self::ExtractingSchema => write!(f, "extracting_schema"),
             Self::Snapshotting => write!(f, "snapshotting"),
             Self::Streaming => write!(f, "streaming"),
             Self::Paused => write!(f, "paused"),

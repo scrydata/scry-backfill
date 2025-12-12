@@ -29,7 +29,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use scry_backfill_pg::producer::{ProducerConfig, ProducerStream, StreamProducer};
 use scry_backfill_pg::source;
 use scry_backfill_pg::source::wal_monitor::{WalAlert, WalAlertLevel, WalMonitor};
-use scry_backfill_pg::source::PostgresSourceConnector;
+use scry_backfill_pg::source::{DdlObjectType, DdlStatement, PostgresSourceConnector};
 
 /// PostgreSQL database replication tool for scry-backfill.
 #[derive(Parser)]
@@ -396,6 +396,93 @@ impl PostgresOrchestrator {
         Ok(())
     }
 
+    /// Send DDL statements via the producer.
+    ///
+    /// DDL statements are encoded as DatabaseEvents with:
+    /// - operation: SnapshotBegin (marker for DDL batch)
+    /// - schema: "ddl" (special schema name to identify DDL events)
+    /// - table: category name (e.g., "Table", "Index")
+    /// - columns: ["object_type", "object_schema", "object_name", "sql"]
+    /// - Each statement becomes a row with the DDL details
+    ///
+    /// The receiver should detect events with schema="ddl" and execute the SQL.
+    async fn send_ddl_batch(&mut self, category: &str, statements: &[DdlStatement]) -> Result<()> {
+        use scry_protocol::database_event::{ColumnValue, OperationType, Row as ProtoRow, TypeTag};
+
+        if statements.is_empty() {
+            debug!(category = category, "No DDL statements to send");
+            return Ok(());
+        }
+
+        info!(
+            category = category,
+            count = statements.len(),
+            "Sending DDL statements"
+        );
+
+        // Convert each DDL statement to a DatabaseEvent
+        let events: Vec<DatabaseEvent> = statements
+            .iter()
+            .map(|stmt| {
+                // Build column values: [object_type, object_schema, object_name, sql]
+                let values = vec![
+                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.object_type.to_string().into_bytes()),
+                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.schema.clone().into_bytes()),
+                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.object_name.clone().into_bytes()),
+                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.sql.clone().into_bytes()),
+                ];
+
+                DatabaseEvent {
+                    event_id: None,
+                    timestamp_us: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_micros() as u64)
+                        .unwrap_or(0),
+                    operation: OperationType::SnapshotBegin, // Marker for DDL
+                    schema: "ddl".to_string(),               // Special schema name
+                    table: category.to_string(),             // DDL category
+                    position: 0,
+                    transaction_id: 0,
+                    new_row: Some(ProtoRow::new(values)),
+                    old_row: None,
+                    columns: vec![
+                        "object_type".to_string(),
+                        "object_schema".to_string(),
+                        "object_name".to_string(),
+                        "sql".to_string(),
+                    ],
+                    relation_meta: None,
+                }
+            })
+            .collect();
+
+        // Build the batch
+        let batch = DatabaseEventBatch::with_events(events)
+            .with_batch_seq(self.control_batch_seq)
+            .with_source_id("scry-backfill");
+        self.control_batch_seq += 1;
+
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
+
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send DDL batch: {}", e))?;
+        }
+
+        debug!(
+            category = category,
+            count = statements.len(),
+            batch_seq = batch.batch_seq,
+            "DDL batch sent"
+        );
+
+        Ok(())
+    }
+
     /// Convert a Value to (TypeTag, bytes) for the producer.
     fn value_to_proto(v: &scry_backfill_core::protocol::Value) -> (scry_protocol::database_event::TypeTag, Vec<u8>) {
         use scry_backfill_core::protocol::Value;
@@ -643,13 +730,103 @@ impl PostgresOrchestrator {
         self.run_cdc_phase(position).await
     }
 
+    /// Run the DDL/schema extraction phase.
+    ///
+    /// Extracts schema objects from the source database and sends them to the receiver
+    /// in dependency order. Uses idempotent DDL statements that are safe to replay.
+    async fn run_ddl_phase(&mut self) -> Result<()> {
+        info!("=== PHASE: Schema/DDL Extraction ===");
+        self.progress.state = BackfillState::ExtractingSchema;
+        self.progress.set_mode_detail("ddl:extracting");
+        self.save_progress().await?;
+
+        // DDL categories in dependency order
+        let categories: [(DdlObjectType, &str); 9] = [
+            (DdlObjectType::Schema, "Schema"),
+            (DdlObjectType::Type, "Type"),
+            (DdlObjectType::Sequence, "Sequence"),
+            (DdlObjectType::Table, "Table"),
+            (DdlObjectType::Index, "Index"),
+            (DdlObjectType::Constraint, "Constraint"),
+            (DdlObjectType::ForeignKey, "ForeignKey"),
+            (DdlObjectType::Trigger, "Trigger"),
+            (DdlObjectType::View, "View"),
+        ];
+
+        for (object_type, category_name) in categories {
+            // Check for shutdown
+            if *self.shutdown_rx.borrow() {
+                info!("Shutdown requested during DDL extraction");
+                return Ok(());
+            }
+
+            // Skip if already sent
+            if self.progress.ddl_categories_sent.contains(category_name) {
+                debug!(category = category_name, "Skipping already-sent DDL category");
+                continue;
+            }
+
+            // Mark current category
+            self.progress.ddl_current_category = Some(category_name.to_string());
+            self.progress.ddl_current_category_sent = 0;
+            self.save_progress().await?;
+
+            // Extract DDL statements
+            info!(category = category_name, "Extracting DDL...");
+            let statements = self.source.extract_ddl(object_type).await
+                .with_context(|| format!("Failed to extract {} DDL", category_name))?;
+
+            // Send the batch
+            if !statements.is_empty() {
+                self.send_ddl_batch(category_name, &statements).await?;
+                self.progress.ddl_current_category_sent = statements.len() as u64;
+            }
+
+            // Mark category complete
+            self.progress.ddl_categories_sent.insert(category_name.to_string());
+            self.progress.ddl_current_category = None;
+            self.save_progress().await?;
+        }
+
+        self.progress.ddl_phase_complete = true;
+        self.save_progress().await?;
+
+        info!("=== Schema/DDL extraction complete ===");
+        Ok(())
+    }
+
     /// Run hybrid mode (snapshot + CDC).
+    ///
+    /// The complete workflow:
+    /// 1. Extract and send schema DDL (if starting fresh)
+    /// 2. Disable foreign keys on receiver
+    /// 3. Snapshot all tables
+    /// 4. Re-enable foreign keys on receiver
+    /// 5. Start CDC streaming
     async fn run_hybrid(&mut self) -> Result<()> {
         // Start WAL monitor before any replication work
         self.start_wal_monitor();
 
-        // Skip replication setup if we're resuming from streaming state
+        // Skip all pre-CDC phases if we're resuming from streaming state
         if self.progress.state != BackfillState::Streaming {
+            // Log the current state and plan
+            if self.progress.state == BackfillState::Idle {
+                info!("=== Starting Fresh Backfill ===");
+                info!("  1. Schema/DDL extraction");
+                info!("  2. Snapshot tables (FK constraints disabled)");
+                info!("  3. Re-enable FK constraints");
+                info!("  4. CDC streaming");
+            } else {
+                info!("=== Resuming Backfill ===");
+                info!(
+                    state = %self.progress.state,
+                    ddl_complete = self.progress.ddl_phase_complete,
+                    completed_tables = self.progress.completed_tables.len(),
+                    last_position = ?self.progress.last_position.map(|p| p.to_pg_lsn()),
+                    "Current checkpoint state"
+                );
+            }
+
             // Set up replication before snapshot
             info!("Setting up replication...");
             self.source
@@ -657,16 +834,27 @@ impl PostgresOrchestrator {
                 .await
                 .context("Failed to setup replication")?;
 
-            // Get snapshot position
+            // Get snapshot position (captured before any reads)
             let snapshot_position = self.source.get_current_position().await?;
             info!(position = %snapshot_position.to_pg_lsn(), "Snapshot position captured");
 
-            // Update metrics to snapshotting mode
-            self.metrics.set_mode(OperationalMode::Snapshotting);
-            self.progress.set_mode_detail("snapshot:starting");
+            // DDL phase (if not already complete)
+            if !self.progress.ddl_phase_complete {
+                self.run_ddl_phase().await?;
+            } else {
+                info!("Skipping DDL phase (already complete)");
+            }
 
-            // Run snapshot phase
+            // Snapshot phase
+            self.metrics.set_mode(OperationalMode::Snapshotting);
+            info!("=== PHASE: Snapshot ===");
             self.run_snapshot_phase().await?;
+
+            // Re-enable foreign keys after snapshot
+            info!("Re-enabling foreign key constraints...");
+            self.emit_control_signal(ControlDirective::EnableForeignKeys)
+                .await
+                .context("Failed to emit EnableForeignKeys signal")?;
 
             // Store position for CDC
             self.progress.last_position = Some(snapshot_position);
@@ -675,7 +863,7 @@ impl PostgresOrchestrator {
             info!(
                 from_lsn = %snapshot_position.to_pg_lsn(),
                 snapshot_tables = self.progress.completed_tables.len(),
-                "Snapshot complete, transitioning to CDC streaming"
+                "=== Snapshot complete, transitioning to CDC streaming ==="
             );
         }
 
@@ -687,6 +875,7 @@ impl PostgresOrchestrator {
         // Update metrics to streaming mode
         self.metrics.set_mode(OperationalMode::Streaming);
         self.progress.set_mode_detail("cdc:streaming");
+        info!("=== PHASE: CDC Streaming from {} ===", position.to_pg_lsn());
 
         let result = self.run_cdc_phase(position).await;
 

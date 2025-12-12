@@ -9,17 +9,16 @@ scry-backfill-pg/src/
 ├── main.rs              # CLI entry point & PostgresOrchestrator
 ├── protocol.rs          # BackfillProtocol implementation
 ├── types.rs             # PostgreSQL type OIDs and encoding/decoding
-├── source/
-│   ├── mod.rs           # PostgresSourceConnector
-│   ├── cdc_client.rs    # CDC streaming client (replication protocol)
-│   ├── copy_decoder.rs  # COPY binary format decoder
-│   ├── pgoutput.rs      # pgoutput logical decoding
-│   ├── replication.rs   # Replication slot management & streaming
-│   └── wal_monitor.rs   # Background WAL retention monitoring
-└── target/
-    ├── mod.rs           # PostgresTargetWriter
-    ├── copy_writer.rs   # COPY binary format writer
-    └── ddl.rs           # DDL generation
+├── producer/
+│   └── stream.rs        # HTTP/2 streaming client for scry-platform
+└── source/
+    ├── mod.rs           # PostgresSourceConnector
+    ├── cdc_client.rs    # CDC streaming client (replication protocol)
+    ├── copy_decoder.rs  # COPY binary format decoder
+    ├── ddl_extractor.rs # DDL extraction from PostgreSQL system catalogs
+    ├── pgoutput.rs      # pgoutput logical decoding
+    ├── replication.rs   # Replication slot management & streaming
+    └── wal_monitor.rs   # Background WAL retention monitoring
 ```
 
 ## Type System
@@ -700,65 +699,54 @@ async fn snapshot_table(&self, table: &TableRef) -> Result<RowStream> {
 }
 ```
 
-## Target Writer
+## Stream Producer
 
-### PostgresTargetWriter
+### HTTP/2 Streaming to scry-platform
+
+Events are streamed to scry-platform via HTTP/2 using FlatBuffers encoding:
 
 ```rust
-pub struct PostgresTargetWriter {
-    config: TargetConfig,
-    client: Arc<RwLock<Option<Client>>>,
-    connected: bool,
-    table_metadata_cache: HashMap<TableRef, CachedTableInfo>,
-    in_transaction: bool,
-}
-
-struct CachedTableInfo {
-    column_names: Vec<String>,
-    column_types: Vec<u32>,
-    primary_key: Vec<String>,
+pub struct StreamProducer {
+    client: reqwest::Client,
+    endpoint: String,
+    shadow_id: String,
+    batch_seq: AtomicU64,
+    control_batch_seq: AtomicU64,
 }
 ```
 
 Key operations:
 
 ```rust
-// Bulk write using COPY
-async fn write_batch(&mut self, table: &TableRef, rows: Vec<Row>) -> Result<WriteResult> {
-    let info = self.get_cached_info(table)?;
+// Send batch of database events
+pub async fn send_batch(&self, batch: DatabaseEventBatch) -> Result<()> {
+    let seq = self.batch_seq.fetch_add(1, Ordering::SeqCst);
 
-    // Start COPY
-    let sink = client.copy_in(
-        &format!("COPY {}.{} ({}) FROM STDIN WITH (FORMAT binary)",
-            schema, table, columns.join(", "))
-    ).await?;
+    let request = self.client
+        .post(&self.endpoint)
+        .header("X-Shadow-Id", &self.shadow_id)
+        .header("X-Batch-Seq", seq.to_string())
+        .header("Content-Type", "application/x-flatbuffers")
+        .body(batch.finished_data().to_vec());
 
-    // Write rows
-    let mut writer = CopyBinaryWriter::new(info.column_types.clone());
-    for row in &rows {
-        writer.write_row(row)?;
-        if writer.should_flush() {
-            sink.send(writer.take_bytes()).await?;
-        }
-    }
-    sink.send(writer.finish()).await?;
-
-    // Finish COPY
-    let rows_written = sink.finish().await?;
-    Ok(WriteResult::success(rows_written, bytes_written))
+    // Retry with exponential backoff on failure
+    self.execute_with_retry(request).await
 }
 
-// Apply single change (CDC)
-async fn apply_change(&mut self, event: &ChangeEvent) -> Result<()> {
-    match event.operation {
-        ChangeOperation::Insert => self.apply_insert(event).await,
-        ChangeOperation::Update => self.apply_update(event).await,
-        ChangeOperation::Delete => self.apply_delete(event).await,
-        ChangeOperation::Begin => self.begin_transaction().await,
-        ChangeOperation::Commit => self.commit_transaction().await,
-    }
+// Emit control signals
+pub async fn emit_control(&self, signal: ControlDirective) -> Result<()> {
+    // DisableForeignKeys, EnableForeignKeys, SequenceSync
+    self.send_control_batch(signal).await
 }
 ```
+
+### Control Signals
+
+The producer emits control signals during the hybrid workflow:
+
+1. **DisableForeignKeys** - Before snapshot phase
+2. **SequenceSync** - After snapshot, includes all sequence values
+3. **EnableForeignKeys** - After sequences are synced
 
 ## Performance Notes
 

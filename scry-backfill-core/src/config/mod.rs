@@ -31,14 +31,8 @@ pub struct Config {
     /// WAL retention monitoring configuration
     pub wal_monitor: WalMonitorConfig,
 
-    /// Event receiver (HTTP server) configuration
-    pub event_receiver: EventReceiverConfig,
-
     /// Resilience configuration (retry, circuit breaker)
     pub resilience: ResilienceConfig,
-
-    /// Dead letter queue configuration
-    pub dlq: DlqConfig,
 
     /// Observability configuration
     pub observability: ObservabilityConfig,
@@ -54,9 +48,7 @@ impl Default for Config {
             source: SourceConfig::default(),
             rate_limiter: RateLimiterConfig::default(),
             wal_monitor: WalMonitorConfig::default(),
-            event_receiver: EventReceiverConfig::default(),
             resilience: ResilienceConfig::default(),
-            dlq: DlqConfig::default(),
             observability: ObservabilityConfig::default(),
             producer: ProducerSettings::default(),
         }
@@ -93,10 +85,6 @@ impl Config {
             .set_default("wal_monitor.disk_critical_threshold_percent", 85)?
             .set_default("wal_monitor.max_wal_bytes_warning", 10_737_418_240i64)?  // 10 GB
             .set_default("wal_monitor.max_wal_bytes_critical", 53_687_091_200i64)? // 50 GB
-            .set_default("event_receiver.enabled", true)?
-            .set_default("event_receiver.listen_address", "0.0.0.0:8080")?
-            .set_default("event_receiver.http2_only", true)?
-            .set_default("event_receiver.max_body_size", 10_485_760i64)?
             .set_default("producer.endpoint", "http://localhost:8080/events/cdc/binary")?
             .set_default("producer.connect_timeout_secs", 10)?
             .set_default("producer.request_timeout_secs", 30)?
@@ -112,14 +100,6 @@ impl Config {
             .set_default("resilience.circuit_breaker_success_threshold", 2)?
             .set_default("resilience.circuit_breaker_open_timeout_secs", 30)?
             .set_default("resilience.circuit_breaker_window_secs", 60)?
-            .set_default("dlq.enabled", true)?
-            .set_default("dlq.max_retries", 3)?
-            .set_default("dlq.storage", "file")?
-            .set_default("dlq.file_path", "/var/lib/scry-backfill/dlq")?
-            .set_default("dlq.max_size_bytes", 104_857_600i64)?
-            .set_default("dlq.max_entries", 100_000i64)?
-            .set_default("dlq.retention_hours", 168)?
-            .set_default("dlq.overflow_policy", "drop_oldest")?
             .set_default("observability.enable_metrics_server", true)?
             .set_default("observability.metrics_server_address", "0.0.0.0:9090")?
             // Add config file (optional)
@@ -381,44 +361,7 @@ impl WalMonitorConfig {
     }
 }
 
-/// Event receiver (HTTP server) configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EventReceiverConfig {
-    /// Enable event receiver
-    pub enabled: bool,
-
-    /// Listen address (host:port)
-    pub listen_address: String,
-
-    /// Force HTTP/2 only
-    pub http2_only: bool,
-
-    /// Auth token (use SCRY_BACKFILL_AUTH_TOKEN env var)
-    #[serde(skip_serializing)]
-    pub auth_token: Option<String>,
-
-    /// Maximum request body size in bytes
-    pub max_body_size: u64,
-
-    /// Request timeout in seconds
-    pub request_timeout_secs: u64,
-}
-
-impl Default for EventReceiverConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            listen_address: "0.0.0.0:8080".to_string(),
-            http2_only: true,
-            auth_token: None,
-            max_body_size: 10_485_760, // 10 MB
-            request_timeout_secs: 30,
-        }
-    }
-}
-
-  /// Producer configuration for streaming events to scry-platform.
+/// Producer configuration for streaming events to scry-platform.
   ///
   /// When `shadow_id` is set, the producer is activated and streams
   /// database events to the configured endpoint.
@@ -535,68 +478,6 @@ impl ResilienceConfig {
     /// Get circuit breaker window as Duration.
     pub fn circuit_breaker_window(&self) -> Duration {
         Duration::from_secs(self.circuit_breaker_window_secs)
-    }
-}
-
-/// Dead letter queue configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DlqConfig {
-    /// Enable DLQ
-    pub enabled: bool,
-
-    /// Max retries before sending to DLQ
-    pub max_retries: u32,
-
-    /// Storage type: "file" or "database"
-    pub storage: String,
-
-    /// File path for file-based DLQ
-    pub file_path: String,
-
-    /// Maximum DLQ size in bytes
-    pub max_size_bytes: u64,
-
-    /// Maximum number of entries
-    pub max_entries: u64,
-
-    /// Retention period in hours
-    pub retention_hours: u64,
-
-    /// Overflow policy: "drop_oldest", "drop_newest", or "pause_ingestion"
-    pub overflow_policy: DlqOverflowPolicy,
-}
-
-impl Default for DlqConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_retries: 3,
-            storage: "file".to_string(),
-            file_path: "/var/lib/scry-backfill/dlq".to_string(),
-            max_size_bytes: 104_857_600, // 100 MB
-            max_entries: 100_000,
-            retention_hours: 168, // 7 days
-            overflow_policy: DlqOverflowPolicy::DropOldest,
-        }
-    }
-}
-
-/// DLQ overflow policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DlqOverflowPolicy {
-    /// Remove oldest entries when full
-    DropOldest,
-    /// Reject new entries when full
-    DropNewest,
-    /// Stop accepting events when full
-    PauseIngestion,
-}
-
-impl Default for DlqOverflowPolicy {
-    fn default() -> Self {
-        Self::DropOldest
     }
 }
 

@@ -2,9 +2,12 @@
 
 pub mod cdc_client;
 pub mod copy_decoder;
+pub mod ddl_extractor;
 pub mod pgoutput;
 pub mod replication;
 pub mod wal_monitor;
+
+pub use ddl_extractor::{DdlExtractor, DdlObjectType, DdlStatement};
 
 use anyhow::{anyhow, Context, Result};
 use async_stream::try_stream;
@@ -241,6 +244,41 @@ impl PostgresSourceConnector {
     /// Set the exported snapshot name for consistent reads.
     pub fn set_exported_snapshot(&mut self, snapshot: String) {
         self.exported_snapshot = Some(snapshot);
+    }
+
+    /// Extract DDL statements of a specific type.
+    ///
+    /// Returns DDL statements for the given object type (schemas, tables, etc.).
+    pub async fn extract_ddl(&self, object_type: DdlObjectType) -> Result<Vec<DdlStatement>> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let extractor = DdlExtractor::new(client);
+
+        match object_type {
+            DdlObjectType::Schema => extractor.extract_schemas().await,
+            DdlObjectType::Type => extractor.extract_types().await,
+            DdlObjectType::Sequence => extractor.extract_sequences().await,
+            DdlObjectType::Table => extractor.extract_tables().await,
+            DdlObjectType::Index => extractor.extract_indexes().await,
+            DdlObjectType::Constraint => extractor.extract_constraints().await,
+            DdlObjectType::ForeignKey => extractor.extract_foreign_keys().await,
+            DdlObjectType::Trigger => extractor.extract_triggers().await,
+            DdlObjectType::View => extractor.extract_views().await,
+        }
+    }
+
+    /// Extract all DDL statements in dependency order.
+    pub async fn extract_all_ddl(&self) -> Result<Vec<DdlStatement>> {
+        let client = self.client.read().await;
+        let client = client
+            .as_ref()
+            .ok_or_else(|| anyhow!("Not connected"))?;
+
+        let extractor = DdlExtractor::new(client);
+        extractor.extract_all().await
     }
 }
 
