@@ -283,6 +283,11 @@ On restart:
 
 ## Key Implementation Details
 
+### Authentication
+- Supports cleartext, MD5, and SCRAM-SHA-256 (PostgreSQL 14+ default)
+- Uses `postgres-protocol` SASL implementation for SCRAM
+- Channel binding not supported (NoTls connections only)
+
 ### Snapshot (COPY Protocol)
 - Uses `COPY table TO STDOUT WITH (FORMAT binary)` for efficient bulk reads
 - Streaming decoder that yields rows as they arrive (no full table buffering)
