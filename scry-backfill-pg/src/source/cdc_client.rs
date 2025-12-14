@@ -366,6 +366,70 @@ impl CdcClient {
         Ok(())
     }
 
+    /// Read AuthenticationSASLContinue message (type 11).
+    async fn read_sasl_continue(&mut self) -> Result<Vec<u8>> {
+        let stream = self.stream.as_mut().ok_or_else(|| anyhow!("Not connected"))?;
+
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+
+        let msg_type = header[0];
+        let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4;
+
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut body).await?;
+        }
+
+        if msg_type != b'R' {
+            return Err(anyhow!("Expected Authentication message, got '{}'", msg_type as char));
+        }
+
+        if body.len() < 4 {
+            return Err(anyhow!("AuthenticationSASLContinue message too short"));
+        }
+
+        let auth_type = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        if auth_type != 11 {
+            return Err(anyhow!("Expected AuthenticationSASLContinue (11), got {}", auth_type));
+        }
+
+        trace!(data_len = body.len() - 4, "Received AuthenticationSASLContinue");
+        Ok(body[4..].to_vec())
+    }
+
+    /// Read AuthenticationSASLFinal message (type 12).
+    async fn read_sasl_final(&mut self) -> Result<Vec<u8>> {
+        let stream = self.stream.as_mut().ok_or_else(|| anyhow!("Not connected"))?;
+
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+
+        let msg_type = header[0];
+        let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4;
+
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut body).await?;
+        }
+
+        if msg_type != b'R' {
+            return Err(anyhow!("Expected Authentication message, got '{}'", msg_type as char));
+        }
+
+        if body.len() < 4 {
+            return Err(anyhow!("AuthenticationSASLFinal message too short"));
+        }
+
+        let auth_type = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        if auth_type != 12 {
+            return Err(anyhow!("Expected AuthenticationSASLFinal (12), got {}", auth_type));
+        }
+
+        trace!(data_len = body.len() - 4, "Received AuthenticationSASLFinal");
+        Ok(body[4..].to_vec())
+    }
+
     /// Start streaming from the given LSN.
     pub async fn start_streaming(&mut self, from_lsn: u64) -> Result<()> {
         self.last_received_lsn = from_lsn;
