@@ -279,6 +279,56 @@ impl CdcClient {
         Ok(())
     }
 
+    /// Handle SASL/SCRAM-SHA-256 authentication.
+    async fn handle_sasl_auth(&mut self, body: &[u8]) -> Result<()> {
+        // Parse supported mechanisms from AuthenticationSASL message
+        // Format: auth_type (4 bytes already consumed) + null-terminated mechanism names + final null
+        let mechanisms_data = &body[4..];
+        let mut mechanisms = Vec::new();
+        let mut start = 0;
+        for (i, &byte) in mechanisms_data.iter().enumerate() {
+            if byte == 0 {
+                if i > start {
+                    if let Ok(s) = std::str::from_utf8(&mechanisms_data[start..i]) {
+                        mechanisms.push(s.to_string());
+                    }
+                }
+                start = i + 1;
+            }
+        }
+
+        debug!(mechanisms = ?mechanisms, "Server supports SASL mechanisms");
+
+        // Check if SCRAM-SHA-256 is supported
+        if !mechanisms.iter().any(|m| m == SCRAM_SHA_256) {
+            return Err(anyhow!(
+                "Server does not support SCRAM-SHA-256. Supported: {:?}",
+                mechanisms
+            ));
+        }
+
+        // Initialize SCRAM state (no TLS = unsupported channel binding)
+        let password = self.config.source.password.as_deref().unwrap_or("");
+        let mut scram = ScramSha256::new(password.as_bytes(), ChannelBinding::unsupported());
+
+        // Send SASLInitialResponse
+        self.send_sasl_initial_response(SCRAM_SHA_256, scram.message()).await?;
+
+        // Read AuthenticationSASLContinue (type 11)
+        let continue_data = self.read_sasl_continue().await?;
+        scram.update(&continue_data).context("SCRAM update failed")?;
+
+        // Send SASLResponse
+        self.send_sasl_response(scram.message()).await?;
+
+        // Read AuthenticationSASLFinal (type 12)
+        let final_data = self.read_sasl_final().await?;
+        scram.finish(&final_data).context("SCRAM verification failed")?;
+
+        debug!("SCRAM-SHA-256 authentication successful");
+        Ok(())
+    }
+
     /// Start streaming from the given LSN.
     pub async fn start_streaming(&mut self, from_lsn: u64) -> Result<()> {
         self.last_received_lsn = from_lsn;
