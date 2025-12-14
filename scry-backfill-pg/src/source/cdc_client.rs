@@ -589,4 +589,27 @@ mod tests {
         client.update_flushed_lsn(80);
         assert_eq!(client.last_flushed_lsn, 80);
     }
+
+    #[test]
+    fn test_parse_sasl_mechanisms() {
+        // AuthenticationSASL body: auth_type (4 bytes) + null-terminated mechanism names
+        let body = b"\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00";
+        let auth_type = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        assert_eq!(auth_type, 10);
+
+        // Parse mechanisms (null-terminated strings after auth_type)
+        let mechanisms_data = &body[4..];
+        let mut mechanisms = Vec::new();
+        let mut start = 0;
+        for (i, &byte) in mechanisms_data.iter().enumerate() {
+            if byte == 0 {
+                if i > start {
+                    mechanisms.push(String::from_utf8_lossy(&mechanisms_data[start..i]).to_string());
+                }
+                start = i + 1;
+            }
+        }
+
+        assert!(mechanisms.contains(&"SCRAM-SHA-256".to_string()));
+    }
 }
