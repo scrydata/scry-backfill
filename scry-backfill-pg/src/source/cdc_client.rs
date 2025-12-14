@@ -208,6 +208,10 @@ impl CdcClient {
                                     self.send_md5_password(&salt).await?;
                                 }
                             }
+                            10 => {
+                                // SASL authentication (SCRAM-SHA-256)
+                                self.handle_sasl_auth(&body).await?;
+                            }
                             _ => return Err(anyhow!("Unsupported authentication type: {}", auth_type)),
                         }
                     }
