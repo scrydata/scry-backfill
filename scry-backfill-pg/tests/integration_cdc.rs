@@ -10,9 +10,8 @@
 mod common;
 
 use common::{get_docker, sql, test_data, CdcPostgresContainer};
-use scry_backfill_core::config::SourceConfig;
 use scry_backfill_core::protocol::{ReplicationPosition, SourceConnector};
-use scry_backfill_pg::source::replication::{ReplicationStream, SlotStatus};
+use scry_backfill_pg::source::replication::ReplicationStream;
 use scry_backfill_pg::source::PostgresSourceConnector;
 
 /// Test that CDC container starts with logical replication available.
@@ -434,4 +433,35 @@ async fn test_temporary_replication_slot() {
 
     // When the connection that created it closes, it should be dropped
     // (testcontainers will clean this up)
+}
+
+/// Test CDC client SCRAM-SHA-256 authentication.
+///
+/// PostgreSQL 14+ uses SCRAM-SHA-256 by default. This test verifies
+/// that the CDC client can successfully authenticate using SCRAM.
+#[tokio::test]
+#[ignore] // Requires Docker
+async fn test_cdc_client_scram_authentication() {
+    use scry_backfill_pg::source::cdc_client::{CdcClient, CdcClientConfig};
+
+    let docker = get_docker().await;
+    let pg = CdcPostgresContainer::start(&docker);
+    pg.wait_ready().await.expect("Container should be ready");
+
+    // Create CDC client config
+    let source_config = pg.source_config();
+    let cdc_config = CdcClientConfig::from_source_config(&source_config);
+
+    // Connect - this should succeed with SCRAM authentication
+    let mut client = CdcClient::new(cdc_config);
+    let result = client.connect().await;
+
+    assert!(
+        result.is_ok(),
+        "CDC client should connect with SCRAM-SHA-256: {:?}",
+        result.err()
+    );
+
+    // Clean up
+    let _ = client.close().await;
 }
