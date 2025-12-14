@@ -329,6 +329,43 @@ impl CdcClient {
         Ok(())
     }
 
+    /// Send SASLInitialResponse message.
+    async fn send_sasl_initial_response(&mut self, mechanism: &str, data: &[u8]) -> Result<()> {
+        let stream = self.stream.as_mut().ok_or_else(|| anyhow!("Not connected"))?;
+
+        // SASLInitialResponse: 'p' + length + mechanism (null-terminated) + data_length + data
+        let msg_len = 4 + mechanism.len() + 1 + 4 + data.len();
+        let mut msg = BytesMut::with_capacity(1 + msg_len);
+        msg.put_u8(b'p');
+        msg.put_i32(msg_len as i32);
+        msg.put_slice(mechanism.as_bytes());
+        msg.put_u8(0);
+        msg.put_i32(data.len() as i32);
+        msg.put_slice(data);
+
+        stream.write_all(&msg).await?;
+        stream.flush().await?;
+        trace!(mechanism = %mechanism, data_len = data.len(), "Sent SASLInitialResponse");
+        Ok(())
+    }
+
+    /// Send SASLResponse message.
+    async fn send_sasl_response(&mut self, data: &[u8]) -> Result<()> {
+        let stream = self.stream.as_mut().ok_or_else(|| anyhow!("Not connected"))?;
+
+        // SASLResponse: 'p' + length + data
+        let msg_len = 4 + data.len();
+        let mut msg = BytesMut::with_capacity(1 + msg_len);
+        msg.put_u8(b'p');
+        msg.put_i32(msg_len as i32);
+        msg.put_slice(data);
+
+        stream.write_all(&msg).await?;
+        stream.flush().await?;
+        trace!(data_len = data.len(), "Sent SASLResponse");
+        Ok(())
+    }
+
     /// Start streaming from the given LSN.
     pub async fn start_streaming(&mut self, from_lsn: u64) -> Result<()> {
         self.last_received_lsn = from_lsn;
