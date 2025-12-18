@@ -13,7 +13,17 @@
       "WebFetch(domain:supabase.github.io)",
       "WebFetch(domain:lib.rs)",
       "WebFetch(domain:raw.githubusercontent.com)",
-      "Bash(cargo build:*)"
+      "Bash(cargo build:*)",
+      "Skill(superpowers:brainstorming)",
+      "Bash(wc:*)",
+      "Bash(grep:*)",
+      "Bash(cargo tree:*)",
+      "Skill(superpowers:subagent-driven-development)",
+      "Bash(git rev-parse:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(cargo fmt:*)",
+      "Skill(superpowers:finishing-a-development-branch)"
     ],
     "deny": [],
     "ask": []
