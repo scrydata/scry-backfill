@@ -405,15 +405,13 @@ impl PostgresOrchestrator {
     /// Send DDL statements via the producer.
     ///
     /// DDL statements are encoded as DatabaseEvents with:
-    /// - operation: SnapshotBegin (marker for DDL batch)
-    /// - schema: "ddl" (special schema name to identify DDL events)
-    /// - table: category name (e.g., "Table", "Index")
-    /// - columns: ["object_type", "object_schema", "object_name", "sql"]
-    /// - Each statement becomes a row with the DDL details
+    /// - operation: Ddl (dedicated DDL operation type)
+    /// - ddl_sql: The SQL statement to execute
+    /// - ddl_object_type: Object category (e.g., "table", "index", "schema")
     ///
-    /// The receiver should detect events with schema="ddl" and execute the SQL.
+    /// The receiver executes each DDL statement in order.
     async fn send_ddl_batch(&mut self, category: &str, statements: &[DdlStatement]) -> Result<()> {
-        use scry_protocol::database_event::{ColumnValue, OperationType, Row as ProtoRow, TypeTag};
+        use scry_protocol::database_event::OperationType;
 
         if statements.is_empty() {
             debug!(category = category, "No DDL statements to send");
@@ -426,38 +424,27 @@ impl PostgresOrchestrator {
             "Sending DDL statements"
         );
 
-        // Convert each DDL statement to a DatabaseEvent
+        // Convert each DDL statement to a DatabaseEvent with Ddl operation type
         let events: Vec<DatabaseEvent> = statements
             .iter()
             .map(|stmt| {
-                // Build column values: [object_type, object_schema, object_name, sql]
-                let values = vec![
-                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.object_type.to_string().into_bytes()),
-                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.schema.clone().into_bytes()),
-                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.object_name.clone().into_bytes()),
-                    ColumnValue::from_pg_binary(TypeTag::Text, 0, stmt.sql.clone().into_bytes()),
-                ];
-
                 DatabaseEvent {
                     event_id: None,
                     timestamp_us: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_micros() as u64)
                         .unwrap_or(0),
-                    operation: OperationType::SnapshotBegin, // Marker for DDL
-                    schema: "ddl".to_string(),               // Special schema name
-                    table: category.to_string(),             // DDL category
+                    operation: OperationType::Ddl,
+                    schema: stmt.schema.clone(),
+                    table: stmt.object_name.clone(),
                     position: 0,
                     transaction_id: 0,
-                    new_row: Some(ProtoRow::new(values)),
+                    new_row: None,
                     old_row: None,
-                    columns: vec![
-                        "object_type".to_string(),
-                        "object_schema".to_string(),
-                        "object_name".to_string(),
-                        "sql".to_string(),
-                    ],
+                    columns: Vec::new(),
                     relation_meta: None,
+                    ddl_sql: Some(stmt.sql.clone()),
+                    ddl_object_type: Some(stmt.object_type.to_string().to_lowercase()),
                 }
             })
             .collect();
@@ -568,6 +555,8 @@ impl PostgresOrchestrator {
             old_row,
             columns: event.columns.clone(),
             relation_meta: None,
+            ddl_sql: None,
+            ddl_object_type: None,
         }
     }
 
