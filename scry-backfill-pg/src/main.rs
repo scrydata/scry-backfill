@@ -736,7 +736,9 @@ impl PostgresOrchestrator {
         self.save_progress().await?;
 
         // DDL categories in dependency order
-        let categories: [(DdlObjectType, &str); 9] = [
+        // Extensions must be first - other DDL may depend on extension functions
+        let categories: [(DdlObjectType, &str); 10] = [
+            (DdlObjectType::Extension, "Extension"),
             (DdlObjectType::Schema, "Schema"),
             (DdlObjectType::Type, "Type"),
             (DdlObjectType::Sequence, "Sequence"),

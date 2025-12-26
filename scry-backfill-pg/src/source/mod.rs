@@ -258,6 +258,7 @@ impl PostgresSourceConnector {
         let extractor = DdlExtractor::new(client);
 
         match object_type {
+            DdlObjectType::Extension => extractor.extract_extensions().await,
             DdlObjectType::Schema => extractor.extract_schemas().await,
             DdlObjectType::Type => extractor.extract_types().await,
             DdlObjectType::Sequence => extractor.extract_sequences().await,

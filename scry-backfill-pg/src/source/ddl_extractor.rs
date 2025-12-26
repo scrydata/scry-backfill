@@ -11,6 +11,7 @@ use tracing::{debug, info};
 /// Type of DDL object being extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DdlObjectType {
+    Extension,
     Schema,
     Type,
     Sequence,
@@ -25,6 +26,7 @@ pub enum DdlObjectType {
 impl std::fmt::Display for DdlObjectType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Extension => write!(f, "Extension"),
             Self::Schema => write!(f, "Schema"),
             Self::Type => write!(f, "Type"),
             Self::Sequence => write!(f, "Sequence"),
@@ -77,6 +79,39 @@ impl<'a> DdlExtractor<'a> {
     /// Create a new DDL extractor.
     pub fn new(client: &'a Client) -> Self {
         Self { client }
+    }
+
+    /// Extract all installed extensions (except system extensions).
+    ///
+    /// Extensions must be created before any DDL that depends on them
+    /// (e.g., tables using uuid_generate_v4() from uuid-ossp).
+    pub async fn extract_extensions(&self) -> Result<Vec<DdlStatement>> {
+        let rows = self
+            .client
+            .query(
+                r#"
+                SELECT extname
+                FROM pg_extension
+                WHERE extname NOT IN ('plpgsql')
+                ORDER BY extname
+                "#,
+                &[],
+            )
+            .await
+            .context("Failed to query extensions")?;
+
+        let statements: Vec<DdlStatement> = rows
+            .iter()
+            .map(|row| {
+                let name: String = row.get(0);
+                // CREATE EXTENSION IF NOT EXISTS is idempotent
+                let sql = format!("CREATE EXTENSION IF NOT EXISTS \"{}\";", name.replace('"', "\"\""));
+                DdlStatement::new(DdlObjectType::Extension, "pg_catalog", &name, sql)
+            })
+            .collect();
+
+        info!(count = statements.len(), "Extracted extensions");
+        Ok(statements)
     }
 
     /// Extract all schemas (except system schemas).
@@ -565,17 +600,21 @@ impl<'a> DdlExtractor<'a> {
     /// Extract all DDL in dependency order.
     ///
     /// Returns DDL statements in the correct order for schema creation:
-    /// 1. Schemas
-    /// 2. Types (enums, etc.)
-    /// 3. Sequences
-    /// 4. Tables (with columns and primary keys)
-    /// 5. Indexes
-    /// 6. Constraints (check, unique)
-    /// 7. Foreign keys
-    /// 8. Triggers
-    /// 9. Views
+    /// 1. Extensions (must be first - other DDL may depend on extension functions)
+    /// 2. Schemas
+    /// 3. Types (enums, etc.)
+    /// 4. Sequences
+    /// 5. Tables (with columns and primary keys)
+    /// 6. Indexes
+    /// 7. Constraints (check, unique)
+    /// 8. Foreign keys
+    /// 9. Triggers
+    /// 10. Views
     pub async fn extract_all(&self) -> Result<Vec<DdlStatement>> {
         let mut all = Vec::new();
+
+        debug!("Extracting extensions...");
+        all.extend(self.extract_extensions().await?);
 
         debug!("Extracting schemas...");
         all.extend(self.extract_schemas().await?);
