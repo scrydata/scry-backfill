@@ -425,11 +425,13 @@ impl PostgresOrchestrator {
         );
 
         // Convert each DDL statement to a DatabaseEvent with Ddl operation type
+        // Use unique event_id to prevent NATS JetStream deduplication from dropping events
         let events: Vec<DatabaseEvent> = statements
             .iter()
-            .map(|stmt| {
+            .enumerate()
+            .map(|(index, stmt)| {
                 DatabaseEvent {
-                    event_id: None,
+                    event_id: Some(format!("ddl-{}-{}", self.control_batch_seq, index)),
                     timestamp_us: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_micros() as u64)
@@ -485,9 +487,9 @@ impl PostgresOrchestrator {
 
         info!("Emitting DdlComplete signal");
 
-        // Create a single DdlComplete event
+        // Create a single DdlComplete event with unique ID to prevent NATS deduplication
         let event = DatabaseEvent {
-            event_id: None,
+            event_id: Some(format!("ddl-complete-{}", self.control_batch_seq)),
             timestamp_us: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
@@ -1294,5 +1296,186 @@ impl PostgresOrchestrator {
     async fn save_progress(&mut self) -> Result<()> {
         self.progress.timestamp = std::time::SystemTime::now();
         progress::save_progress(&self.checkpoint_path, &self.progress)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scry_protocol::database_event::{DatabaseEvent, OperationType};
+    use std::collections::HashSet;
+
+    /// Helper to generate event_id using the same format as send_ddl_batch
+    fn generate_ddl_event_id(batch_seq: u64, index: usize) -> String {
+        format!("ddl-{}-{}", batch_seq, index)
+    }
+
+    /// Helper to generate event_id using the same format as emit_ddl_complete
+    fn generate_ddl_complete_event_id(batch_seq: u64) -> String {
+        format!("ddl-complete-{}", batch_seq)
+    }
+
+    /// Test that DDL events have unique event_ids to prevent NATS deduplication.
+    ///
+    /// This test verifies that the event_id generation pattern used in send_ddl_batch
+    /// produces unique IDs for each event within a batch and across batches.
+    #[test]
+    fn test_ddl_events_have_unique_ids() {
+        // Simulate multiple DDL batches with multiple events each
+        let mut all_event_ids = HashSet::new();
+
+        // Batch 0 with 5 events (like 5 sequences)
+        for index in 0..5 {
+            let event_id = generate_ddl_event_id(0, index);
+            assert!(
+                all_event_ids.insert(event_id.clone()),
+                "Duplicate event_id found: {}",
+                event_id
+            );
+        }
+
+        // Batch 1 with 3 events
+        for index in 0..3 {
+            let event_id = generate_ddl_event_id(1, index);
+            assert!(
+                all_event_ids.insert(event_id.clone()),
+                "Duplicate event_id found: {}",
+                event_id
+            );
+        }
+
+        // Batch 2 with 10 events
+        for index in 0..10 {
+            let event_id = generate_ddl_event_id(2, index);
+            assert!(
+                all_event_ids.insert(event_id.clone()),
+                "Duplicate event_id found: {}",
+                event_id
+            );
+        }
+
+        // Total should be 5 + 3 + 10 = 18 unique IDs
+        assert_eq!(all_event_ids.len(), 18);
+    }
+
+    /// Test that DdlComplete events have unique event_ids.
+    #[test]
+    fn test_ddl_complete_events_have_unique_ids() {
+        let mut all_event_ids = HashSet::new();
+
+        // Multiple DdlComplete events from different batch sequences
+        for batch_seq in 0..10 {
+            let event_id = generate_ddl_complete_event_id(batch_seq);
+            assert!(
+                all_event_ids.insert(event_id.clone()),
+                "Duplicate DdlComplete event_id found: {}",
+                event_id
+            );
+        }
+
+        assert_eq!(all_event_ids.len(), 10);
+    }
+
+    /// Test that DDL and DdlComplete event_ids don't collide.
+    #[test]
+    fn test_ddl_and_ddl_complete_ids_dont_collide() {
+        let mut all_event_ids = HashSet::new();
+
+        // DDL events from batch 5
+        for index in 0..5 {
+            let event_id = generate_ddl_event_id(5, index);
+            all_event_ids.insert(event_id);
+        }
+
+        // DdlComplete from batch 5
+        let complete_id = generate_ddl_complete_event_id(5);
+        assert!(
+            all_event_ids.insert(complete_id.clone()),
+            "DdlComplete event_id collided with DDL event_id: {}",
+            complete_id
+        );
+    }
+
+    /// Test that the NATS deduplication fallback would cause collisions without event_id.
+    ///
+    /// This demonstrates the bug that occurs when event_id is None.
+    #[test]
+    fn test_nats_dedup_collision_without_event_id() {
+        // Simulate events without event_id (the bug scenario)
+        let events: Vec<DatabaseEvent> = (0..5)
+            .map(|_| DatabaseEvent {
+                event_id: None, // BUG: No unique ID
+                position: 0,    // Same position for all DDL
+                timestamp_us: 1735220643302737, // Same timestamp (tight loop)
+                operation: OperationType::Ddl,
+                schema: String::new(),
+                table: String::new(),
+                transaction_id: 0,
+                new_row: None,
+                old_row: None,
+                columns: Vec::new(),
+                relation_meta: None,
+                ddl_sql: None,
+                ddl_object_type: None,
+            })
+            .collect();
+
+        // Generate msg_ids using NATS fallback logic
+        let msg_ids: Vec<String> = events
+            .iter()
+            .map(|event| {
+                event.event_id.clone().unwrap_or_else(|| {
+                    format!("{}-{}", event.position, event.timestamp_us)
+                })
+            })
+            .collect();
+
+        // All msg_ids should be the same (demonstrating the bug)
+        let unique_ids: HashSet<_> = msg_ids.iter().collect();
+        assert_eq!(
+            unique_ids.len(),
+            1,
+            "Without event_id, all events get same msg_id - this is the bug!"
+        );
+    }
+
+    /// Test that with unique event_ids, NATS deduplication works correctly.
+    #[test]
+    fn test_nats_dedup_works_with_event_id() {
+        let batch_seq = 2u64;
+        let events: Vec<DatabaseEvent> = (0..5)
+            .map(|i| DatabaseEvent {
+                event_id: Some(generate_ddl_event_id(batch_seq, i)), // FIX: Unique ID
+                position: 0,    // Same position for all DDL
+                timestamp_us: 1735220643302737, // Same timestamp (tight loop)
+                operation: OperationType::Ddl,
+                schema: String::new(),
+                table: String::new(),
+                transaction_id: 0,
+                new_row: None,
+                old_row: None,
+                columns: Vec::new(),
+                relation_meta: None,
+                ddl_sql: None,
+                ddl_object_type: None,
+            })
+            .collect();
+
+        // Generate msg_ids using NATS logic
+        let msg_ids: Vec<String> = events
+            .iter()
+            .map(|event| {
+                event.event_id.clone().unwrap_or_else(|| {
+                    format!("{}-{}", event.position, event.timestamp_us)
+                })
+            })
+            .collect();
+
+        // All msg_ids should be unique (fix works)
+        let unique_ids: HashSet<_> = msg_ids.iter().collect();
+        assert_eq!(
+            unique_ids.len(),
+            5,
+            "With event_id, all events have unique msg_ids"
+        );
     }
 }
