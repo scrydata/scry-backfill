@@ -788,9 +788,11 @@ impl PostgresOrchestrator {
 
         // DDL categories in dependency order
         // Extensions must be first - other DDL may depend on extension functions
-        let categories: [(DdlObjectType, &str); 10] = [
+        // Functions must be before triggers that depend on them
+        let categories: [(DdlObjectType, &str); 11] = [
             (DdlObjectType::Extension, "Extension"),
             (DdlObjectType::Schema, "Schema"),
+            (DdlObjectType::Function, "Function"),
             (DdlObjectType::Type, "Type"),
             (DdlObjectType::Sequence, "Sequence"),
             (DdlObjectType::Table, "Table"),

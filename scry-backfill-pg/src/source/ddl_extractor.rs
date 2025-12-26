@@ -13,6 +13,7 @@ use tracing::{debug, info};
 pub enum DdlObjectType {
     Extension,
     Schema,
+    Function,
     Type,
     Sequence,
     Table,
@@ -28,6 +29,7 @@ impl std::fmt::Display for DdlObjectType {
         match self {
             Self::Extension => write!(f, "Extension"),
             Self::Schema => write!(f, "Schema"),
+            Self::Function => write!(f, "Function"),
             Self::Type => write!(f, "Type"),
             Self::Sequence => write!(f, "Sequence"),
             Self::Table => write!(f, "Table"),
@@ -142,6 +144,60 @@ impl<'a> DdlExtractor<'a> {
             .collect();
 
         info!(count = statements.len(), "Extracted schemas");
+        Ok(statements)
+    }
+
+    /// Extract all user-defined functions and procedures.
+    ///
+    /// Functions must be created before triggers that depend on them.
+    /// Uses `pg_get_functiondef()` to get complete, executable CREATE statements.
+    pub async fn extract_functions(&self) -> Result<Vec<DdlStatement>> {
+        let rows = self
+            .client
+            .query(
+                r#"
+                SELECT
+                    n.nspname AS schema,
+                    p.proname AS name,
+                    p.prokind AS kind,
+                    pg_get_functiondef(p.oid) AS definition
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND p.prokind IN ('f', 'p')
+                ORDER BY n.nspname, p.proname
+                "#,
+                &[],
+            )
+            .await
+            .context("Failed to query functions")?;
+
+        let statements: Vec<DdlStatement> = rows
+            .iter()
+            .map(|row| {
+                let schema: String = row.get(0);
+                let name: String = row.get(1);
+                let kind: i8 = row.get(2);
+                let definition: String = row.get(3);
+
+                // pg_get_functiondef returns CREATE FUNCTION/PROCEDURE statement
+                // Use CREATE OR REPLACE for idempotency
+                let sql = if definition.starts_with("CREATE FUNCTION") {
+                    definition.replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+                } else if definition.starts_with("CREATE PROCEDURE") {
+                    definition.replacen("CREATE PROCEDURE", "CREATE OR REPLACE PROCEDURE", 1)
+                } else {
+                    definition
+                };
+
+                let kind_str = if kind == b'p' as i8 { "procedure" } else { "function" };
+                debug!(schema = %schema, name = %name, kind = kind_str, "Extracted function/procedure");
+
+                DdlStatement::new(DdlObjectType::Function, schema, name, sql)
+            })
+            .collect();
+
+        info!(count = statements.len(), "Extracted functions and procedures");
         Ok(statements)
     }
 
@@ -604,14 +660,15 @@ impl<'a> DdlExtractor<'a> {
     /// Returns DDL statements in the correct order for schema creation:
     /// 1. Extensions (must be first - other DDL may depend on extension functions)
     /// 2. Schemas
-    /// 3. Types (enums, etc.)
-    /// 4. Sequences
-    /// 5. Tables (with columns and primary keys)
-    /// 6. Indexes
-    /// 7. Constraints (check, unique)
-    /// 8. Foreign keys
-    /// 9. Triggers
-    /// 10. Views
+    /// 3. Functions/Procedures (must be before triggers that depend on them)
+    /// 4. Types (enums, etc.)
+    /// 5. Sequences
+    /// 6. Tables (with columns and primary keys)
+    /// 7. Indexes
+    /// 8. Constraints (check, unique)
+    /// 9. Foreign keys
+    /// 10. Triggers
+    /// 11. Views
     pub async fn extract_all(&self) -> Result<Vec<DdlStatement>> {
         let mut all = Vec::new();
 
@@ -620,6 +677,9 @@ impl<'a> DdlExtractor<'a> {
 
         debug!("Extracting schemas...");
         all.extend(self.extract_schemas().await?);
+
+        debug!("Extracting functions...");
+        all.extend(self.extract_functions().await?);
 
         debug!("Extracting types...");
         all.extend(self.extract_types().await?);
@@ -682,6 +742,7 @@ mod tests {
     #[test]
     fn test_ddl_object_type_display() {
         assert_eq!(DdlObjectType::Schema.to_string(), "Schema");
+        assert_eq!(DdlObjectType::Function.to_string(), "Function");
         assert_eq!(DdlObjectType::Table.to_string(), "Table");
         assert_eq!(DdlObjectType::ForeignKey.to_string(), "ForeignKey");
     }
