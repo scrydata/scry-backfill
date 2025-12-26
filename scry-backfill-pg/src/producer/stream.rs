@@ -416,6 +416,166 @@ impl StreamProducer {
         let _ = self.close(stream).await;
         result
     }
+
+    /// Send a DDL batch to the dedicated DDL endpoint.
+    ///
+    /// This method sends batches to `/events/ddl/binary` instead of the default
+    /// CDC endpoint. Used for DDL statements during the schema extraction phase.
+    ///
+    /// The DDL endpoint uses the `X-Shadow-Id` header for routing.
+    pub async fn send_ddl_batch(
+        &self,
+        stream: &mut ProducerStream,
+        batch: &DatabaseEventBatch,
+    ) -> Result<BatchAck, ProducerError> {
+        if !stream.is_active() {
+            return Err(ProducerError::StreamClosed);
+        }
+
+        // Serialize the batch
+        let data = serialize_batch(batch).map_err(|e| {
+            ProducerError::SerializationFailed(format!("Failed to serialize DDL batch: {}", e))
+        })?;
+
+        // Build the DDL endpoint URI by replacing the path in the stream URI
+        let ddl_uri = self.build_ddl_uri(&stream.uri)?;
+
+        // Build the request
+        let mut request_builder = Request::builder()
+            .method(Method::POST)
+            .uri(ddl_uri)
+            .header("content-type", "application/x-scry-batch");
+
+        // Add auth header if configured
+        if let Some(auth) = &stream.auth_header {
+            request_builder = request_builder.header("authorization", auth.as_str());
+        }
+
+        // Add shadow ID header for routing to scry-platform
+        if let Some(shadow_id) = &stream.shadow_id {
+            request_builder = request_builder.header("x-shadow-id", shadow_id.as_str());
+        }
+
+        let request = request_builder
+            .body(Full::new(Bytes::from(data)))
+            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build DDL request: {}", e)))?;
+
+        // Send the request with timeout
+        let response = tokio::time::timeout(stream.timeout, stream.client.request(request))
+            .await
+            .map_err(|_| ProducerError::Timeout)?
+            .map_err(|e| {
+                stream.mark_closed();
+                ProducerError::ConnectionFailed(e.to_string())
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            // Try to read error body
+            let body_result = response.into_body().collect().await;
+            let error_msg = if let Ok(body) = body_result {
+                String::from_utf8_lossy(&body.to_bytes()).to_string()
+            } else {
+                format!("Status: {}", status)
+            };
+
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                stream.mark_closed();
+            }
+
+            return Err(ProducerError::ServerError(error_msg));
+        }
+
+        // Parse the response body
+        let body = response.into_body().collect().await.map_err(|e| {
+            ProducerError::InvalidResponse(format!("Failed to read DDL response body: {}", e))
+        })?;
+        let body_bytes = body.to_bytes();
+
+        let ack = serde_json::from_slice::<BatchAck>(&body_bytes)
+            .map_err(|e| ProducerError::InvalidResponse(format!("Failed to parse DDL response: {}", e)))?;
+
+        stream.batches_sent += 1;
+
+        // Log warnings if any
+        if let Some(ref error) = ack.error {
+            warn!(batch_seq = ack.batch_seq, error = %error, "DDL batch had warnings");
+        }
+
+        debug!(
+            batch_seq = ack.batch_seq,
+            events = ack.events,
+            total_sent = stream.batches_sent,
+            "DDL batch sent successfully"
+        );
+
+        Ok(ack)
+    }
+
+    /// Build the DDL endpoint URI from the base URI.
+    ///
+    /// Replaces the path component with `/events/ddl/binary`.
+    fn build_ddl_uri(&self, base_uri: &Uri) -> Result<Uri, ProducerError> {
+        let authority = base_uri.authority()
+            .ok_or_else(|| ProducerError::ConnectionFailed("Missing authority in URI".to_string()))?;
+
+        let scheme = base_uri.scheme_str().unwrap_or("http");
+
+        let ddl_uri_str = format!("{}://{}/events/ddl/binary", scheme, authority);
+
+        ddl_uri_str.parse()
+            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build DDL URI: {}", e)))
+    }
+
+    /// Send a DDL batch with automatic retry on transient failures.
+    pub async fn send_ddl_batch_with_retry(
+        &self,
+        stream: &mut ProducerStream,
+        batch: &DatabaseEventBatch,
+    ) -> Result<BatchAck, ProducerError> {
+        let mut last_error = None;
+        let mut backoff_ms = self.config.initial_backoff_ms;
+
+        for attempt in 0..=self.config.max_retries {
+            match self.send_ddl_batch(stream, batch).await {
+                Ok(ack) => return Ok(ack),
+                Err(e) => {
+                    // Check if retryable
+                    let is_retryable = matches!(
+                        &e,
+                        ProducerError::Timeout | ProducerError::ConnectionFailed(_)
+                    );
+
+                    if !is_retryable || attempt >= self.config.max_retries {
+                        return Err(e);
+                    }
+
+                    warn!(
+                        attempt = attempt + 1,
+                        max_retries = self.config.max_retries,
+                        backoff_ms = backoff_ms,
+                        error = %e,
+                        "Retrying DDL batch send"
+                    );
+
+                    // Wait before retry
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+
+                    // Exponential backoff
+                    backoff_ms = (backoff_ms * 2).min(self.config.max_backoff_ms);
+
+                    // Reconnect if stream was closed
+                    if !stream.is_active() {
+                        *stream = self.connect().await?;
+                    }
+
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or(ProducerError::SendFailed("Max retries exceeded".to_string())))
+    }
 }
 
 #[cfg(test)]

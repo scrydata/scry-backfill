@@ -462,7 +462,7 @@ impl PostgresOrchestrator {
         }
 
         if let Some(ref mut stream) = self.producer_stream {
-            self.producer.send_batch(stream, &batch).await
+            self.producer.send_ddl_batch(stream, &batch).await
                 .map_err(|e| anyhow!("Failed to send DDL batch: {}", e))?;
         }
 
@@ -473,6 +473,55 @@ impl PostgresOrchestrator {
             "DDL batch sent"
         );
 
+        Ok(())
+    }
+
+    /// Emit a DdlComplete event to signal that the DDL phase is finished.
+    ///
+    /// This event tells the receiver that all DDL statements have been sent
+    /// and the receiver can proceed with subsequent phases.
+    async fn emit_ddl_complete(&mut self) -> Result<()> {
+        use scry_protocol::database_event::OperationType;
+
+        info!("Emitting DdlComplete signal");
+
+        // Create a single DdlComplete event
+        let event = DatabaseEvent {
+            event_id: None,
+            timestamp_us: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            operation: OperationType::DdlComplete,
+            schema: String::new(),
+            table: String::new(),
+            position: 0,
+            transaction_id: 0,
+            new_row: None,
+            old_row: None,
+            columns: Vec::new(),
+            relation_meta: None,
+            ddl_sql: None,
+            ddl_object_type: None,
+        };
+
+        let batch = DatabaseEventBatch::with_events(vec![event])
+            .with_batch_seq(self.control_batch_seq)
+            .with_source_id("scry-backfill");
+        self.control_batch_seq += 1;
+
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
+
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_ddl_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send DdlComplete: {}", e))?;
+        }
+
+        debug!(batch_seq = batch.batch_seq, "DdlComplete signal sent");
         Ok(())
     }
 
@@ -784,6 +833,10 @@ impl PostgresOrchestrator {
             self.progress.ddl_current_category = None;
             self.save_progress().await?;
         }
+
+        // Emit DdlComplete signal to notify receiver that DDL phase is finished
+        self.emit_ddl_complete().await
+            .context("Failed to emit DdlComplete signal")?;
 
         self.progress.ddl_phase_complete = true;
         self.save_progress().await?;
