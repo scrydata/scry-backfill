@@ -443,8 +443,9 @@ impl<'a> DdlExtractor<'a> {
                 let constraint_def: String = row.get(4);
 
                 // Wrap in DO block for idempotency
+                // Catch both duplicate_object (constraint exists) and duplicate_table (underlying index exists)
                 let sql = format!(
-                    "DO $$ BEGIN ALTER TABLE {}.{} ADD CONSTRAINT {} {}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+                    "DO $$ BEGIN ALTER TABLE {}.{} ADD CONSTRAINT {} {}; EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL; END $$;",
                     quote_ident(&schema),
                     quote_ident(&table_name),
                     quote_ident(&constraint_name),
@@ -491,8 +492,9 @@ impl<'a> DdlExtractor<'a> {
                 let constraint_def: String = row.get(3);
 
                 // Wrap in DO block for idempotency
+                // Catch both duplicate_object (constraint exists) and duplicate_table (underlying index exists)
                 let sql = format!(
-                    "DO $$ BEGIN ALTER TABLE {}.{} ADD CONSTRAINT {} {}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+                    "DO $$ BEGIN ALTER TABLE {}.{} ADD CONSTRAINT {} {}; EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL; END $$;",
                     quote_ident(&schema),
                     quote_ident(&table_name),
                     quote_ident(&constraint_name),
