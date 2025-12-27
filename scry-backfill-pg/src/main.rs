@@ -527,6 +527,55 @@ impl PostgresOrchestrator {
         Ok(())
     }
 
+    /// Emit a BackfillComplete event to signal that the backfill phase is finished.
+    ///
+    /// This event tells the receiver that the initial snapshot is complete and
+    /// the shadow can transition to the ready state for query replay.
+    async fn emit_backfill_complete(&mut self) -> Result<()> {
+        use scry_protocol::database_event::OperationType;
+
+        info!("Emitting BackfillComplete signal");
+
+        // Create a single BackfillComplete event with unique ID
+        let event = DatabaseEvent {
+            event_id: Some(format!("backfill-complete-{}", self.control_batch_seq)),
+            timestamp_us: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            operation: OperationType::BackfillComplete,
+            schema: String::new(),
+            table: String::new(),
+            position: 0,
+            transaction_id: 0,
+            new_row: None,
+            old_row: None,
+            columns: Vec::new(),
+            relation_meta: None,
+            ddl_sql: None,
+            ddl_object_type: None,
+        };
+
+        let batch = DatabaseEventBatch::with_events(vec![event])
+            .with_batch_seq(self.control_batch_seq)
+            .with_source_id("scry-backfill");
+        self.control_batch_seq += 1;
+
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
+
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send BackfillComplete: {}", e))?;
+        }
+
+        debug!(batch_seq = batch.batch_seq, "BackfillComplete signal sent");
+        Ok(())
+    }
+
     /// Convert a Value to (TypeTag, bytes) for the producer.
     fn value_to_proto(v: &scry_backfill_core::protocol::Value) -> (scry_protocol::database_event::TypeTag, Vec<u8>) {
         use scry_backfill_core::protocol::Value;
@@ -919,6 +968,10 @@ impl PostgresOrchestrator {
                 snapshot_tables = self.progress.completed_tables.len(),
                 "=== Snapshot complete, transitioning to CDC streaming ==="
             );
+
+            // Signal that backfill is complete - shadow can transition to ready state
+            self.emit_backfill_complete().await
+                .context("Failed to emit BackfillComplete signal")?;
         }
 
         // Run CDC phase
