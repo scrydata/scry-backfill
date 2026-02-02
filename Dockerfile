@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 # Copy workspace files
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY scry-backfill-core ./scry-backfill-core
 COPY scry-backfill-pg ./scry-backfill-pg
 COPY scry-test-receiver ./scry-test-receiver
