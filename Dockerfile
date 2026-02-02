@@ -2,8 +2,8 @@
 #
 # Multi-stage build for the scry-backfill-pg binary
 #
-# Build from parent directory to include scry-protocol:
-#   cd .. && docker build -t scry-backfill -f scry-backfill/Dockerfile .
+# Build:
+#   docker build -t scry-backfill .
 
 FROM rust:1.85-bookworm AS builder
 
@@ -15,17 +15,11 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# Copy scry-protocol first (dependency)
-COPY scry-protocol /scry-protocol
-
 # Copy workspace files
-COPY scry-backfill/Cargo.toml scry-backfill/Cargo.lock ./
-COPY scry-backfill/scry-backfill-core ./scry-backfill-core
-COPY scry-backfill/scry-backfill-pg ./scry-backfill-pg
-COPY scry-backfill/scry-test-receiver ./scry-test-receiver
-
-# Update Cargo.toml to use absolute path for scry-protocol
-RUN sed -i 's|path = "../scry-protocol"|path = "/scry-protocol"|g' Cargo.toml
+COPY Cargo.toml Cargo.lock ./
+COPY scry-backfill-core ./scry-backfill-core
+COPY scry-backfill-pg ./scry-backfill-pg
+COPY scry-test-receiver ./scry-test-receiver
 
 # Build release binary
 RUN cargo build --release --package scry-backfill-pg
