@@ -95,6 +95,9 @@ impl Config {
             .set_default("resilience.retry_max_backoff_ms", 5000)?
             .set_default("resilience.retry_backoff_multiplier", 2.0)?
             .set_default("resilience.retry_jitter_factor", 0.1)?
+            .set_default("resilience.connection_max_attempts", 10)?
+            .set_default("resilience.connection_initial_backoff_ms", 1000)?
+            .set_default("resilience.connection_max_backoff_ms", 30000)?
             .set_default("resilience.circuit_breaker_enabled", true)?
             .set_default("resilience.circuit_breaker_failure_threshold", 5)?
             .set_default("resilience.circuit_breaker_success_threshold", 2)?
@@ -431,6 +434,17 @@ pub struct ResilienceConfig {
     /// Jitter factor (0.0 - 1.0)
     pub retry_jitter_factor: f64,
 
+    // Connection retry settings (separate from operation retries)
+    // These have longer timeouts for startup scenarios
+    /// Maximum connection retry attempts
+    pub connection_max_attempts: u32,
+
+    /// Initial backoff for connection retries in milliseconds
+    pub connection_initial_backoff_ms: u64,
+
+    /// Maximum backoff for connection retries in milliseconds
+    pub connection_max_backoff_ms: u64,
+
     // Circuit breaker settings
     /// Enable circuit breaker
     pub circuit_breaker_enabled: bool,
@@ -457,6 +471,10 @@ impl Default for ResilienceConfig {
             retry_max_backoff_ms: 5000,
             retry_backoff_multiplier: 2.0,
             retry_jitter_factor: 0.1,
+            // Connection retries have longer timeouts for startup scenarios
+            connection_max_attempts: 10,
+            connection_initial_backoff_ms: 1000,
+            connection_max_backoff_ms: 30000,
             circuit_breaker_enabled: true,
             circuit_breaker_failure_threshold: 5,
             circuit_breaker_success_threshold: 2,
@@ -475,6 +493,16 @@ impl ResilienceConfig {
     /// Get max backoff as Duration.
     pub fn max_backoff(&self) -> Duration {
         Duration::from_millis(self.retry_max_backoff_ms)
+    }
+
+    /// Get connection initial backoff as Duration.
+    pub fn connection_initial_backoff(&self) -> Duration {
+        Duration::from_millis(self.connection_initial_backoff_ms)
+    }
+
+    /// Get connection max backoff as Duration.
+    pub fn connection_max_backoff(&self) -> Duration {
+        Duration::from_millis(self.connection_max_backoff_ms)
     }
 
     /// Get circuit breaker open timeout as Duration.

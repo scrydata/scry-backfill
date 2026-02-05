@@ -13,6 +13,7 @@ use scry_backfill_core::protocol::{
 };
 use scry_backfill_core::progress;
 use scry_backfill_core::rate_limiter::RateLimiter;
+use scry_backfill_core::resilience::{RetryConfig, RetryStrategy};
 use scry_backfill_core::Config;
 use scry_protocol::database_event::{
     ControlDirective, DatabaseEvent, DatabaseEventBatch, SequenceValue,
@@ -753,8 +754,9 @@ impl PostgresOrchestrator {
             });
         }
 
-        // Connect to source database
-        self.connect().await?;
+        // Connect to source database with retry logic
+        // This handles the case where PostgreSQL is still initializing
+        self.connect_with_retry().await?;
 
         // Try to load existing progress from file
         if let Some(p) = progress::load_progress(&self.checkpoint_path)? {
@@ -789,6 +791,82 @@ impl PostgresOrchestrator {
             .context("Failed to connect to source")?;
 
         Ok(())
+    }
+
+    /// Connect to source database with retry logic.
+    ///
+    /// This handles transient connection failures that may occur when the
+    /// database is still initializing (e.g., running init scripts).
+    async fn connect_with_retry(&mut self) -> Result<()> {
+        // Extract config values upfront to avoid borrow conflicts
+        let max_attempts = self.config.resilience.connection_max_attempts;
+        let initial_backoff = self.config.resilience.connection_initial_backoff();
+        let max_backoff = self.config.resilience.connection_max_backoff();
+        let backoff_multiplier = self.config.resilience.retry_backoff_multiplier;
+        let jitter_factor = self.config.resilience.retry_jitter_factor;
+        let host = self.config.source.host.clone();
+
+        // Build retry config from connection-specific settings
+        let retry_config = RetryConfig {
+            max_attempts,
+            initial_backoff,
+            max_backoff,
+            backoff_multiplier,
+            jitter_factor,
+        };
+
+        let retry_strategy = RetryStrategy::new(retry_config);
+
+        info!(
+            host = %host,
+            max_attempts = max_attempts,
+            initial_backoff_ms = initial_backoff.as_millis() as u64,
+            max_backoff_ms = max_backoff.as_millis() as u64,
+            "Connecting to source database with retry..."
+        );
+
+        // We need to use a closure that captures self mutably, so we use a loop
+        // instead of the retry strategy's execute method
+        let mut attempt = 0u32;
+        loop {
+            match self.connect().await {
+                Ok(()) => {
+                    if attempt > 0 {
+                        info!(
+                            host = %host,
+                            attempts = attempt + 1,
+                            "Connected to source database after retries"
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    if attempt + 1 >= max_attempts {
+                        return Err(error).context(format!(
+                            "Failed to connect to source database after {} attempts",
+                            attempt + 1
+                        ));
+                    }
+
+                    if !is_connection_retryable(&error) {
+                        return Err(error).context("Non-retryable connection error");
+                    }
+
+                    let backoff = retry_strategy.calculate_backoff(attempt);
+                    warn!(
+                        host = %host,
+                        attempt = attempt + 1,
+                        max_attempts = max_attempts,
+                        backoff_ms = backoff.as_millis() as u64,
+                        error = %error,
+                        "Connection failed, retrying..."
+                    );
+
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     /// Disconnect from source database.
@@ -1352,6 +1430,22 @@ impl PostgresOrchestrator {
         self.progress.timestamp = std::time::SystemTime::now();
         progress::save_progress(&self.checkpoint_path, &self.progress)
     }
+}
+
+/// Check if a connection error is retryable.
+///
+/// Retryable errors include transient network issues that may resolve
+/// if the database is still starting up or temporarily unavailable.
+fn is_connection_retryable(error: &anyhow::Error) -> bool {
+    let msg = error.to_string().to_lowercase();
+    msg.contains("connection refused")
+        || msg.contains("timeout")
+        || msg.contains("temporarily unavailable")
+        || msg.contains("connection reset")
+        || msg.contains("no route to host")
+        || msg.contains("network is unreachable")
+        || msg.contains("host is down")
+        || msg.contains("connection timed out")
 }
 
 #[cfg(test)]
