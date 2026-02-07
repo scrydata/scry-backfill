@@ -797,6 +797,8 @@ impl PostgresOrchestrator {
     ///
     /// This handles transient connection failures that may occur when the
     /// database is still initializing (e.g., running init scripts).
+    /// Retries for up to `connection_retry_timeout_secs` (default 60s),
+    /// unless the error is non-retryable (e.g., bad credentials).
     async fn connect_with_retry(&mut self) -> Result<()> {
         // Extract config values upfront to avoid borrow conflicts
         let max_attempts = self.config.resilience.connection_max_attempts;
@@ -804,6 +806,7 @@ impl PostgresOrchestrator {
         let max_backoff = self.config.resilience.connection_max_backoff();
         let backoff_multiplier = self.config.resilience.retry_backoff_multiplier;
         let jitter_factor = self.config.resilience.retry_jitter_factor;
+        let timeout = self.config.resilience.connection_retry_timeout();
         let host = self.config.source.host.clone();
 
         // Build retry config from connection-specific settings
@@ -819,14 +822,13 @@ impl PostgresOrchestrator {
 
         info!(
             host = %host,
-            max_attempts = max_attempts,
+            timeout_secs = timeout.as_secs(),
             initial_backoff_ms = initial_backoff.as_millis() as u64,
             max_backoff_ms = max_backoff.as_millis() as u64,
             "Connecting to source database with retry..."
         );
 
-        // We need to use a closure that captures self mutably, so we use a loop
-        // instead of the retry strategy's execute method
+        let start = Instant::now();
         let mut attempt = 0u32;
         loop {
             match self.connect().await {
@@ -835,28 +837,33 @@ impl PostgresOrchestrator {
                         info!(
                             host = %host,
                             attempts = attempt + 1,
+                            elapsed_secs = start.elapsed().as_secs(),
                             "Connected to source database after retries"
                         );
                     }
                     return Ok(());
                 }
                 Err(error) => {
-                    if attempt + 1 >= max_attempts {
+                    // Fail immediately on non-retryable errors (bad credentials, etc.)
+                    if is_connection_non_retryable(&error) {
+                        return Err(error).context("Non-retryable connection error");
+                    }
+
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
                         return Err(error).context(format!(
-                            "Failed to connect to source database after {} attempts",
+                            "Failed to connect to source database after {}s ({} attempts)",
+                            elapsed.as_secs(),
                             attempt + 1
                         ));
                     }
 
-                    if !is_connection_retryable(&error) {
-                        return Err(error).context("Non-retryable connection error");
-                    }
-
-                    let backoff = retry_strategy.calculate_backoff(attempt);
+                    let remaining = timeout - elapsed;
+                    let backoff = retry_strategy.calculate_backoff(attempt).min(remaining);
                     warn!(
                         host = %host,
                         attempt = attempt + 1,
-                        max_attempts = max_attempts,
+                        remaining_secs = remaining.as_secs(),
                         backoff_ms = backoff.as_millis() as u64,
                         error = %error,
                         "Connection failed, retrying..."
@@ -1432,20 +1439,20 @@ impl PostgresOrchestrator {
     }
 }
 
-/// Check if a connection error is retryable.
+/// Check if a connection error is non-retryable (i.e., should fail immediately).
 ///
-/// Retryable errors include transient network issues that may resolve
-/// if the database is still starting up or temporarily unavailable.
-fn is_connection_retryable(error: &anyhow::Error) -> bool {
+/// Non-retryable errors are permanent configuration issues like bad credentials,
+/// missing databases, or permission problems. Everything else (connection refused,
+/// DNS failures, timeouts, network errors) is retried until the deadline.
+fn is_connection_non_retryable(error: &anyhow::Error) -> bool {
     let msg = error.to_string().to_lowercase();
-    msg.contains("connection refused")
-        || msg.contains("timeout")
-        || msg.contains("temporarily unavailable")
-        || msg.contains("connection reset")
-        || msg.contains("no route to host")
-        || msg.contains("network is unreachable")
-        || msg.contains("host is down")
-        || msg.contains("connection timed out")
+    msg.contains("password authentication failed")
+        || msg.contains("no pg_hba.conf entry")
+        || msg.contains("authentication failed")
+        || msg.contains("permission denied")
+        || msg.contains("does not exist")
+        || msg.contains("ssl/tls required")
+        || msg.contains("ssl off")
 }
 
 #[cfg(test)]

@@ -86,6 +86,9 @@ disk_warning_threshold_percent = 70
 disk_critical_threshold_percent = 85
 max_wal_bytes_warning = 10737418240   # 10 GB
 max_wal_bytes_critical = 53687091200  # 50 GB
+
+[resilience]
+connection_retry_timeout_secs = 60  # How long to retry connecting to source DB
 ```
 
 ### 3. Run the Backfill
@@ -328,6 +331,7 @@ Environment variables use `SCRY_BACKFILL_` prefix with `__` for nesting:
 - `SCRY_BACKFILL_BACKFILL__MODE` - Operation mode (snapshot, cdc, hybrid)
 - `SCRY_BACKFILL_BACKFILL__CHECKPOINT_PATH` - Checkpoint file path (auto-detected if not set)
 - `SCRY_BACKFILL_RATE_LIMITER__MAX_ROWS_PER_SECOND` - Rate limit
+- `SCRY_BACKFILL_RESILIENCE__CONNECTION_RETRY_TIMEOUT_SECS` - Connection retry timeout (default: 60)
 - `SCRY_BACKFILL_WAL_MONITOR__ENABLED` - Enable WAL monitoring
 - `SCRY_BACKFILL_WAL_MONITOR__DISK_CRITICAL_THRESHOLD_PERCENT` - Critical disk threshold
 - `SCRY_BACKFILL_LOG` - Log level filter (e.g., "info,scry_backfill=debug")

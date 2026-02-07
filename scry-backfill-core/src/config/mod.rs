@@ -98,6 +98,7 @@ impl Config {
             .set_default("resilience.connection_max_attempts", 10)?
             .set_default("resilience.connection_initial_backoff_ms", 1000)?
             .set_default("resilience.connection_max_backoff_ms", 30000)?
+            .set_default("resilience.connection_retry_timeout_secs", 60)?
             .set_default("resilience.circuit_breaker_enabled", true)?
             .set_default("resilience.circuit_breaker_failure_threshold", 5)?
             .set_default("resilience.circuit_breaker_success_threshold", 2)?
@@ -445,6 +446,11 @@ pub struct ResilienceConfig {
     /// Maximum backoff for connection retries in milliseconds
     pub connection_max_backoff_ms: u64,
 
+    /// Total timeout for connection retries in seconds.
+    /// The retry loop will keep retrying until this duration elapses,
+    /// regardless of the attempt count. Default: 60 seconds.
+    pub connection_retry_timeout_secs: u64,
+
     // Circuit breaker settings
     /// Enable circuit breaker
     pub circuit_breaker_enabled: bool,
@@ -475,6 +481,7 @@ impl Default for ResilienceConfig {
             connection_max_attempts: 10,
             connection_initial_backoff_ms: 1000,
             connection_max_backoff_ms: 30000,
+            connection_retry_timeout_secs: 60,
             circuit_breaker_enabled: true,
             circuit_breaker_failure_threshold: 5,
             circuit_breaker_success_threshold: 2,
@@ -503,6 +510,11 @@ impl ResilienceConfig {
     /// Get connection max backoff as Duration.
     pub fn connection_max_backoff(&self) -> Duration {
         Duration::from_millis(self.connection_max_backoff_ms)
+    }
+
+    /// Get connection retry timeout as Duration.
+    pub fn connection_retry_timeout(&self) -> Duration {
+        Duration::from_secs(self.connection_retry_timeout_secs)
     }
 
     /// Get circuit breaker open timeout as Duration.
