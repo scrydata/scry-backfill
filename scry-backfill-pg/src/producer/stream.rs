@@ -264,11 +264,17 @@ impl StreamProducer {
         })
     }
 
-    /// Send a batch over the stream and wait for acknowledgment.
-    pub async fn send_batch(
+    /// Send a batch to the given URI endpoint.
+    ///
+    /// Common implementation for both CDC and DDL batch sending. The `label`
+    /// parameter is used in error messages and log output (e.g., "Batch" or
+    /// "DDL batch").
+    async fn send_to_endpoint(
         &self,
         stream: &mut ProducerStream,
         batch: &DatabaseEventBatch,
+        uri: Uri,
+        label: &str,
     ) -> Result<BatchAck, ProducerError> {
         if !stream.is_active() {
             return Err(ProducerError::StreamClosed);
@@ -276,13 +282,13 @@ impl StreamProducer {
 
         // Serialize the batch
         let data = serialize_batch(batch).map_err(|e| {
-            ProducerError::SerializationFailed(format!("Failed to serialize batch: {}", e))
+            ProducerError::SerializationFailed(format!("Failed to serialize {}: {}", label, e))
         })?;
 
         // Build the request
         let mut request_builder = Request::builder()
             .method(Method::POST)
-            .uri(stream.uri.clone())
+            .uri(uri)
             .header("content-type", "application/x-scry-batch");
 
         // Add auth header if configured
@@ -297,7 +303,7 @@ impl StreamProducer {
 
         let request = request_builder
             .body(Full::new(Bytes::from(data)))
-            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build request: {}", e)))?;
+            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build {} request: {}", label, e)))?;
 
         // Send the request with timeout
         let response = tokio::time::timeout(stream.timeout, stream.client.request(request))
@@ -327,41 +333,55 @@ impl StreamProducer {
 
         // Parse the response body
         let body = response.into_body().collect().await.map_err(|e| {
-            ProducerError::InvalidResponse(format!("Failed to read response body: {}", e))
+            ProducerError::InvalidResponse(format!("Failed to read {} response body: {}", label, e))
         })?;
         let body_bytes = body.to_bytes();
 
         let ack = serde_json::from_slice::<BatchAck>(&body_bytes)
-            .map_err(|e| ProducerError::InvalidResponse(format!("Failed to parse response: {}", e)))?;
+            .map_err(|e| ProducerError::InvalidResponse(format!("Failed to parse {} response: {}", label, e)))?;
 
         stream.batches_sent += 1;
 
         // Log warnings if any
         if let Some(ref error) = ack.error {
-            warn!(batch_seq = ack.batch_seq, error = %error, "Batch had warnings");
+            warn!(batch_seq = ack.batch_seq, error = %error, "{} had warnings", label);
         }
 
         debug!(
             batch_seq = ack.batch_seq,
             events = ack.events,
             total_sent = stream.batches_sent,
-            "Batch sent successfully"
+            "{} sent successfully", label
         );
 
         Ok(ack)
     }
 
-    /// Send a batch with automatic retry on transient failures.
-    pub async fn send_batch_with_retry(
+    /// Send a batch over the stream and wait for acknowledgment.
+    pub async fn send_batch(
         &self,
         stream: &mut ProducerStream,
         batch: &DatabaseEventBatch,
+    ) -> Result<BatchAck, ProducerError> {
+        let uri = stream.uri.clone();
+        self.send_to_endpoint(stream, batch, uri, "Batch").await
+    }
+
+    /// Send a batch with retry, using the given URI and label for the send operation.
+    ///
+    /// Common retry loop for both CDC and DDL batch sending.
+    async fn send_with_retry_inner(
+        &self,
+        stream: &mut ProducerStream,
+        batch: &DatabaseEventBatch,
+        uri: Uri,
+        label: &str,
     ) -> Result<BatchAck, ProducerError> {
         let mut last_error = None;
         let mut backoff_ms = self.config.initial_backoff_ms;
 
         for attempt in 0..=self.config.max_retries {
-            match self.send_batch(stream, batch).await {
+            match self.send_to_endpoint(stream, batch, uri.clone(), label).await {
                 Ok(ack) => return Ok(ack),
                 Err(e) => {
                     // Check if retryable
@@ -379,7 +399,7 @@ impl StreamProducer {
                         max_retries = self.config.max_retries,
                         backoff_ms = backoff_ms,
                         error = %e,
-                        "Retrying batch send"
+                        "Retrying {} send", label
                     );
 
                     // Wait before retry
@@ -399,6 +419,16 @@ impl StreamProducer {
         }
 
         Err(last_error.unwrap_or(ProducerError::SendFailed("Max retries exceeded".to_string())))
+    }
+
+    /// Send a batch with automatic retry on transient failures.
+    pub async fn send_batch_with_retry(
+        &self,
+        stream: &mut ProducerStream,
+        batch: &DatabaseEventBatch,
+    ) -> Result<BatchAck, ProducerError> {
+        let uri = stream.uri.clone();
+        self.send_with_retry_inner(stream, batch, uri, "batch").await
     }
 
     /// Close the stream gracefully.
@@ -428,88 +458,8 @@ impl StreamProducer {
         stream: &mut ProducerStream,
         batch: &DatabaseEventBatch,
     ) -> Result<BatchAck, ProducerError> {
-        if !stream.is_active() {
-            return Err(ProducerError::StreamClosed);
-        }
-
-        // Serialize the batch
-        let data = serialize_batch(batch).map_err(|e| {
-            ProducerError::SerializationFailed(format!("Failed to serialize DDL batch: {}", e))
-        })?;
-
-        // Build the DDL endpoint URI by replacing the path in the stream URI
         let ddl_uri = self.build_ddl_uri(&stream.uri)?;
-
-        // Build the request
-        let mut request_builder = Request::builder()
-            .method(Method::POST)
-            .uri(ddl_uri)
-            .header("content-type", "application/x-scry-batch");
-
-        // Add auth header if configured
-        if let Some(auth) = &stream.auth_header {
-            request_builder = request_builder.header("authorization", auth.as_str());
-        }
-
-        // Add shadow ID header for routing to scry-platform
-        if let Some(shadow_id) = &stream.shadow_id {
-            request_builder = request_builder.header("x-shadow-id", shadow_id.as_str());
-        }
-
-        let request = request_builder
-            .body(Full::new(Bytes::from(data)))
-            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build DDL request: {}", e)))?;
-
-        // Send the request with timeout
-        let response = tokio::time::timeout(stream.timeout, stream.client.request(request))
-            .await
-            .map_err(|_| ProducerError::Timeout)?
-            .map_err(|e| {
-                stream.mark_closed();
-                ProducerError::ConnectionFailed(e.to_string())
-            })?;
-
-        let status = response.status();
-        if !status.is_success() {
-            // Try to read error body
-            let body_result = response.into_body().collect().await;
-            let error_msg = if let Ok(body) = body_result {
-                String::from_utf8_lossy(&body.to_bytes()).to_string()
-            } else {
-                format!("Status: {}", status)
-            };
-
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                stream.mark_closed();
-            }
-
-            return Err(ProducerError::ServerError(error_msg));
-        }
-
-        // Parse the response body
-        let body = response.into_body().collect().await.map_err(|e| {
-            ProducerError::InvalidResponse(format!("Failed to read DDL response body: {}", e))
-        })?;
-        let body_bytes = body.to_bytes();
-
-        let ack = serde_json::from_slice::<BatchAck>(&body_bytes)
-            .map_err(|e| ProducerError::InvalidResponse(format!("Failed to parse DDL response: {}", e)))?;
-
-        stream.batches_sent += 1;
-
-        // Log warnings if any
-        if let Some(ref error) = ack.error {
-            warn!(batch_seq = ack.batch_seq, error = %error, "DDL batch had warnings");
-        }
-
-        debug!(
-            batch_seq = ack.batch_seq,
-            events = ack.events,
-            total_sent = stream.batches_sent,
-            "DDL batch sent successfully"
-        );
-
-        Ok(ack)
+        self.send_to_endpoint(stream, batch, ddl_uri, "DDL batch").await
     }
 
     /// Build the DDL endpoint URI from the base URI.
@@ -533,48 +483,8 @@ impl StreamProducer {
         stream: &mut ProducerStream,
         batch: &DatabaseEventBatch,
     ) -> Result<BatchAck, ProducerError> {
-        let mut last_error = None;
-        let mut backoff_ms = self.config.initial_backoff_ms;
-
-        for attempt in 0..=self.config.max_retries {
-            match self.send_ddl_batch(stream, batch).await {
-                Ok(ack) => return Ok(ack),
-                Err(e) => {
-                    // Check if retryable
-                    let is_retryable = matches!(
-                        &e,
-                        ProducerError::Timeout | ProducerError::ConnectionFailed(_)
-                    );
-
-                    if !is_retryable || attempt >= self.config.max_retries {
-                        return Err(e);
-                    }
-
-                    warn!(
-                        attempt = attempt + 1,
-                        max_retries = self.config.max_retries,
-                        backoff_ms = backoff_ms,
-                        error = %e,
-                        "Retrying DDL batch send"
-                    );
-
-                    // Wait before retry
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-
-                    // Exponential backoff
-                    backoff_ms = (backoff_ms * 2).min(self.config.max_backoff_ms);
-
-                    // Reconnect if stream was closed
-                    if !stream.is_active() {
-                        *stream = self.connect().await?;
-                    }
-
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        Err(last_error.unwrap_or(ProducerError::SendFailed("Max retries exceeded".to_string())))
+        let ddl_uri = self.build_ddl_uri(&stream.uri)?;
+        self.send_with_retry_inner(stream, batch, ddl_uri, "DDL batch").await
     }
 }
 
