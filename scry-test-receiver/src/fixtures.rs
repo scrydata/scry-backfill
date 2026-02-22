@@ -159,6 +159,7 @@ impl BenchFixtures {
             relations: vec![relation_meta],
             control_directive: None,
             sequence_values: None,
+            backfill_metadata: None,
         }
     }
 
@@ -184,6 +185,7 @@ impl BenchFixtures {
             relations: vec![relation_meta],
             control_directive: None,
             sequence_values: None,
+            backfill_metadata: None,
         }
     }
 

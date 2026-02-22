@@ -528,6 +528,86 @@ impl PostgresOrchestrator {
         Ok(())
     }
 
+    /// Emit a BackfillStart event with estimated table/row counts.
+    ///
+    /// This event tells the receiver that backfill is starting and provides
+    /// metadata for progress tracking (estimated total rows, table count).
+    async fn emit_backfill_start(&mut self, tables: &[TableRef]) -> Result<()> {
+        use scry_protocol::database_event::{BackfillMetadata, OperationType};
+
+        info!("Emitting BackfillStart signal");
+
+        // Gather estimated row counts from pg_class.reltuples for each table
+        let mut estimated_total_rows: u64 = 0;
+        for table in tables {
+            match self.source.get_table_metadata(table).await {
+                Ok(metadata) => {
+                    if let Some(count) = metadata.estimated_row_count {
+                        estimated_total_rows = estimated_total_rows.saturating_add(count);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        table = %table,
+                        error = %e,
+                        "failed to get metadata for row estimate, skipping"
+                    );
+                }
+            }
+        }
+
+        let metadata = BackfillMetadata {
+            table_count: tables.len() as u32,
+            estimated_total_rows,
+        };
+
+        info!(
+            table_count = metadata.table_count,
+            estimated_total_rows = metadata.estimated_total_rows,
+            "BackfillStart metadata computed"
+        );
+
+        // Create a BackfillStart event
+        let event = DatabaseEvent {
+            event_id: Some(format!("backfill-start-{}", self.control_batch_seq)),
+            timestamp_us: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            operation: OperationType::BackfillStart,
+            schema: String::new(),
+            table: String::new(),
+            position: 0,
+            transaction_id: 0,
+            new_row: None,
+            old_row: None,
+            columns: Vec::new(),
+            relation_meta: None,
+            ddl_sql: None,
+            ddl_object_type: None,
+        };
+
+        let batch = DatabaseEventBatch::with_events(vec![event])
+            .with_batch_seq(self.control_batch_seq)
+            .with_source_id("scry-backfill")
+            .with_backfill_metadata(metadata);
+        self.control_batch_seq += 1;
+
+        // Ensure we have an active stream
+        if self.producer_stream.is_none() || !self.producer_stream.as_ref().map(|s| s.is_active()).unwrap_or(false) {
+            self.producer_stream = Some(self.producer.connect().await
+                .map_err(|e| anyhow!("Failed to connect producer: {}", e))?);
+        }
+
+        if let Some(ref mut stream) = self.producer_stream {
+            self.producer.send_batch(stream, &batch).await
+                .map_err(|e| anyhow!("Failed to send BackfillStart: {}", e))?;
+        }
+
+        debug!(batch_seq = batch.batch_seq, "BackfillStart signal sent");
+        Ok(())
+    }
+
     /// Emit a BackfillComplete event to signal that the backfill phase is finished.
     ///
     /// This event tells the receiver that the initial snapshot is complete and
@@ -1091,6 +1171,10 @@ impl PostgresOrchestrator {
         // Get tables to snapshot
         let tables = self.get_filtered_tables().await?;
         info!(count = tables.len(), "Tables to snapshot");
+
+        // Emit BackfillStart with estimated row counts for progress tracking
+        self.emit_backfill_start(&tables).await
+            .context("Failed to emit BackfillStart signal")?;
 
         // Build set of completed tables
         let completed: HashSet<_> = self.progress.completed_tables.iter().cloned().collect();
