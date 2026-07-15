@@ -10,6 +10,7 @@ use bytes::Bytes;
 use bytes::{BufMut, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use scry_protocol::database_event::{serialize_batch, DatabaseEventBatch};
@@ -71,6 +72,11 @@ pub struct ProducerConfig {
 
     /// Maximum backoff duration for retries.
     pub max_backoff_ms: u64,
+
+    /// Optional path to a PEM CA certificate to trust for TLS connections
+    /// (e.g., a self-signed receiver cert). When unset, the platform's
+    /// native root certificate store is used.
+    pub tls_ca_cert_path: Option<String>,
 }
 
 impl ProducerConfig {
@@ -85,6 +91,7 @@ impl ProducerConfig {
             max_retries: 3,
             initial_backoff_ms: 100,
             max_backoff_ms: 10_000,
+            tls_ca_cert_path: None,
         }
     }
 
@@ -127,6 +134,12 @@ impl ProducerConfig {
     /// Set the max retries.
     pub fn with_max_retries(mut self, retries: u32) -> Self {
         self.max_retries = retries;
+        self
+    }
+
+    /// Set the path to a PEM CA certificate to trust for TLS connections.
+    pub fn with_tls_ca_cert(mut self, path: &str) -> Self {
+        self.tls_ca_cert_path = Some(path.to_string());
         self
     }
 }
@@ -182,7 +195,7 @@ pub struct ProducerStream {
     shadow_id: Option<String>,
 
     /// Reference to the client.
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 
     /// Request timeout.
     timeout: Duration,
@@ -217,13 +230,19 @@ impl ProducerStream {
 /// provides connection reuse across multiple requests.
 pub struct StreamProducer {
     config: Arc<ProducerConfig>,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
 impl StreamProducer {
     /// Create a new stream producer.
+    ///
+    /// The connector supports both `http://` (h2c, for back-compat with
+    /// existing plaintext deployments) and `https://` (real TLS) endpoints.
+    /// When `config.tls_ca_cert_path` is set, only that PEM CA is trusted
+    /// (useful for self-signed receiver certs); otherwise the platform's
+    /// native root certificate store is used.
     pub fn new(config: ProducerConfig) -> Result<Self, ProducerError> {
-        let connector = HttpConnector::new();
+        let connector = Self::build_connector(config.tls_ca_cert_path.as_deref())?;
 
         // Build the HTTP/2 client with connection pooling
         let client = Client::builder(TokioExecutor::new())
@@ -235,6 +254,65 @@ impl StreamProducer {
             config: Arc::new(config),
             client,
         })
+    }
+
+    /// Build the HTTPS-capable connector, optionally pinned to a single CA.
+    fn build_connector(
+        tls_ca_cert_path: Option<&str>,
+    ) -> Result<HttpsConnector<HttpConnector>, ProducerError> {
+        let builder = hyper_rustls::HttpsConnectorBuilder::new();
+
+        let connector = if let Some(path) = tls_ca_cert_path {
+            let pem = std::fs::read(path).map_err(|e| {
+                ProducerError::ConnectionFailed(format!(
+                    "Failed to read TLS CA cert '{}': {}",
+                    path, e
+                ))
+            })?;
+            let mut reader = std::io::BufReader::new(pem.as_slice());
+            let certs = rustls_pemfile::certs(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    ProducerError::ConnectionFailed(format!(
+                        "Failed to parse TLS CA cert '{}': {}",
+                        path, e
+                    ))
+                })?;
+
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in certs {
+                roots.add(cert).map_err(|e| {
+                    ProducerError::ConnectionFailed(format!(
+                        "Failed to add TLS CA cert '{}' to root store: {}",
+                        path, e
+                    ))
+                })?;
+            }
+
+            let tls_config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+
+            builder
+                .with_tls_config(tls_config)
+                .https_or_http()
+                .enable_http2()
+                .build()
+        } else {
+            builder
+                .with_native_roots()
+                .map_err(|e| {
+                    ProducerError::ConnectionFailed(format!(
+                        "Failed to load native TLS root certificates: {}",
+                        e
+                    ))
+                })?
+                .https_or_http()
+                .enable_http2()
+                .build()
+        };
+
+        Ok(connector)
     }
 
     /// Create a stream handle for sending batches.

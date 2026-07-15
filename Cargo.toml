@@ -35,6 +35,11 @@ http-body-util = "0.1"
 tower = { version = "0.4", features = ["timeout", "limit"] }
 tower-http = { version = "0.5", features = ["compression-gzip", "trace", "limit"] }
 
+# TLS (producer -> receiver front door)
+rustls = { version = "0.23", features = ["ring"] }
+hyper-rustls = { version = "0.27", features = ["http2", "native-tokio", "ring", "tls12"] }
+rustls-pemfile = "2"
+
 # Serialization & config
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -81,6 +86,8 @@ mockall = "0.12"
 wiremock = "0.6"
 tempfile = "3.8"
 criterion = { version = "0.5", features = ["async_tokio"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rcgen = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

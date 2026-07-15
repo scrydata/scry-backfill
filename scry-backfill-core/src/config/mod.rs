@@ -397,6 +397,12 @@ impl WalMonitorConfig {
 
       /// Maximum retry attempts for failed requests
       pub max_retries: u32,
+
+      /// Optional path to a PEM CA certificate to trust for TLS connections
+      /// to the receiver (e.g., a self-signed cert). Only used when
+      /// `endpoint` is `https://`; when unset, the platform's native root
+      /// certificate store is used.
+      pub tls_ca_cert_path: Option<String>,
   }
 
   impl Default for ProducerSettings {
@@ -408,6 +414,7 @@ impl WalMonitorConfig {
               connect_timeout_secs: 10,
               request_timeout_secs: 30,
               max_retries: 3,
+              tls_ca_cert_path: None,
           }
       }
   }
