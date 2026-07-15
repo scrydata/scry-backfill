@@ -36,8 +36,15 @@ tower = { version = "0.4", features = ["timeout", "limit"] }
 tower-http = { version = "0.5", features = ["compression-gzip", "trace", "limit"] }
 
 # TLS (producer -> receiver front door)
-rustls = { version = "0.23", features = ["ring"] }
-hyper-rustls = { version = "0.27", features = ["http2", "native-tokio", "ring", "tls12"] }
+# default-features = false + explicit feature list avoids pulling in the
+# unused aws-lc-rs/aws-lc-sys crypto backend; we standardize on "ring"
+# (see StreamProducer::build_connector, which installs an explicit
+# rustls::crypto::ring::default_provider() rather than relying on any
+# process-default provider).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# default-features = false: hyper-rustls's default feature set includes
+# "aws-lc-rs", which would otherwise pull that backend back in alongside ring.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "native-tokio", "ring", "tls12", "logging"] }
 rustls-pemfile = "2"
 
 # Serialization & config
@@ -86,7 +93,10 @@ mockall = "0.12"
 wiremock = "0.6"
 tempfile = "3.8"
 criterion = { version = "0.5", features = ["async_tokio"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+# "tls-rustls-no-provider" (not "tls-rustls") avoids axum-server forcing on
+# rustls' aws-lc-rs feature; the ring provider we install as process default
+# (see producer_tls.rs) is used instead.
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
 
 [workspace.lints.rust]

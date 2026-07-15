@@ -61,57 +61,32 @@ fn build_batch() -> scry_protocol::database_event::DatabaseEventBatch {
 }
 
 #[tokio::test]
-async fn producer_sends_batch_over_tls_to_https_endpoint() {
+async fn producer_sends_batch_over_tls_to_https_endpoint() -> anyhow::Result<()> {
     // rustls needs a process-default crypto provider (idempotent install).
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // 1. Generate a self-signed cert/key for "localhost" into a tempdir.
-    let dir = match tempfile::tempdir() {
-        Ok(d) => d,
-        Err(e) => {
-            assert!(false, "failed to create tempdir: {e}");
-            return;
-        }
-    };
-    let certified = match rcgen::generate_simple_self_signed(vec!["localhost".to_string()]) {
-        Ok(c) => c,
-        Err(e) => {
-            assert!(false, "failed to generate self-signed cert: {e}");
-            return;
-        }
-    };
+    let dir = tempfile::tempdir().map_err(|e| anyhow::anyhow!("failed to create tempdir: {e}"))?;
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .map_err(|e| anyhow::anyhow!("failed to generate self-signed cert: {e}"))?;
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let cert_path = dir.path().join("cert.pem");
     let key_path = dir.path().join("key.pem");
-    if let Err(e) = std::fs::write(&cert_path, &cert_pem) {
-        assert!(false, "failed to write cert: {e}");
-        return;
-    }
-    if let Err(e) = std::fs::write(&key_path, &key_pem) {
-        assert!(false, "failed to write key: {e}");
-        return;
-    }
+    std::fs::write(&cert_path, &cert_pem)
+        .map_err(|e| anyhow::anyhow!("failed to write cert: {e}"))?;
+    std::fs::write(&key_path, &key_pem).map_err(|e| anyhow::anyhow!("failed to write key: {e}"))?;
 
     // 2. Bind an ephemeral loopback port for the mock TLS receiver.
-    let std_listener = match StdTcpListener::bind("127.0.0.1:0") {
-        Ok(l) => l,
-        Err(e) => {
-            assert!(false, "failed to bind listener: {e}");
-            return;
-        }
-    };
-    if let Err(e) = std_listener.set_nonblocking(true) {
-        assert!(false, "failed to set nonblocking: {e}");
-        return;
-    }
-    let port = match std_listener.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(e) => {
-            assert!(false, "failed to get local addr: {e}");
-            return;
-        }
-    };
+    let std_listener = StdTcpListener::bind("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("failed to bind listener: {e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| anyhow::anyhow!("failed to set nonblocking: {e}"))?;
+    let port = std_listener
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("failed to get local addr: {e}"))?
+        .port();
 
     // 3. Stand up a minimal HTTP/2 TLS server that accepts POST /events/cdc/binary.
     let hits = HitCounter::default();
@@ -119,13 +94,9 @@ async fn producer_sends_batch_over_tls_to_https_endpoint() {
         .route("/events/cdc/binary", post(cdc_binary_handler))
         .with_state(hits.clone());
 
-    let tls_config = match RustlsConfig::from_pem_file(&cert_path, &key_path).await {
-        Ok(c) => c,
-        Err(e) => {
-            assert!(false, "failed to load TLS config: {e}");
-            return;
-        }
-    };
+    let tls_config = RustlsConfig::from_pem_file(&cert_path, &key_path)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to load TLS config: {e}"))?;
 
     let handle = axum_server::Handle::new();
     let server_handle = handle.clone();
@@ -143,20 +114,12 @@ async fn producer_sends_batch_over_tls_to_https_endpoint() {
     let config = ProducerConfig::new(&format!("https://localhost:{port}/events/cdc/binary"))
         .with_tls_ca_cert(&cert_path.to_string_lossy());
 
-    let producer = match StreamProducer::new(config) {
-        Ok(p) => p,
-        Err(e) => {
-            assert!(false, "failed to create producer: {e}");
-            return;
-        }
-    };
-    let mut stream = match producer.connect().await {
-        Ok(s) => s,
-        Err(e) => {
-            assert!(false, "failed to connect producer stream: {e}");
-            return;
-        }
-    };
+    let producer = StreamProducer::new(config)
+        .map_err(|e| anyhow::anyhow!("failed to create producer: {e}"))?;
+    let mut stream = producer
+        .connect()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to connect producer stream: {e}"))?;
 
     let batch = build_batch();
     let result = producer.send_batch(&mut stream, &batch).await;
@@ -164,13 +127,8 @@ async fn producer_sends_batch_over_tls_to_https_endpoint() {
     handle.shutdown();
     let _ = server_task.await;
 
-    let ack = match result {
-        Ok(ack) => ack,
-        Err(e) => {
-            assert!(false, "expected TLS send to succeed, got error: {e}");
-            return;
-        }
-    };
+    let ack =
+        result.map_err(|e| anyhow::anyhow!("expected TLS send to succeed, got error: {e}"))?;
 
     assert!(ack.is_ok(), "expected ack status ok, got: {:?}", ack);
     assert_eq!(
@@ -178,4 +136,6 @@ async fn producer_sends_batch_over_tls_to_https_endpoint() {
         1,
         "expected the mock TLS receiver to be hit exactly once"
     );
+
+    Ok(())
 }

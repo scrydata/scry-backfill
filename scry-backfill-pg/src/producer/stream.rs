@@ -10,7 +10,7 @@ use bytes::Bytes;
 use bytes::{BufMut, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri};
-use hyper_rustls::HttpsConnector;
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use scry_protocol::database_event::{serialize_batch, DatabaseEventBatch};
@@ -257,10 +257,19 @@ impl StreamProducer {
     }
 
     /// Build the HTTPS-capable connector, optionally pinned to a single CA.
+    ///
+    /// Both branches construct the `rustls::ClientConfig` with an explicit
+    /// `CryptoProvider` (`builder_with_provider`) rather than the bare
+    /// `ClientConfig::builder()`, which panics if no process-default
+    /// `CryptoProvider` has been installed. Using the explicit-provider form
+    /// means this `pub` API never depends on global installation state (see
+    /// `main.rs`'s `install_default()` call, which remains as defensive
+    /// belt-and-suspenders but is not relied upon here).
     fn build_connector(
         tls_ca_cert_path: Option<&str>,
     ) -> Result<HttpsConnector<HttpConnector>, ProducerError> {
         let builder = hyper_rustls::HttpsConnectorBuilder::new();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
 
         let connector = if let Some(path) = tls_ca_cert_path {
             let pem = std::fs::read(path).map_err(|e| {
@@ -289,7 +298,16 @@ impl StreamProducer {
                 })?;
             }
 
-            let tls_config = rustls::ClientConfig::builder()
+            if roots.is_empty() {
+                return Err(ProducerError::ConnectionFailed(format!(
+                    "no valid PEM certificates found in CA file: {}",
+                    path
+                )));
+            }
+
+            let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| ProducerError::ConnectionFailed(format!("TLS config error: {}", e)))?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
 
@@ -299,7 +317,9 @@ impl StreamProducer {
                 .enable_http2()
                 .build()
         } else {
-            builder
+            let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| ProducerError::ConnectionFailed(format!("TLS config error: {}", e)))?
                 .with_native_roots()
                 .map_err(|e| {
                     ProducerError::ConnectionFailed(format!(
@@ -307,6 +327,10 @@ impl StreamProducer {
                         e
                     ))
                 })?
+                .with_no_client_auth();
+
+            builder
+                .with_tls_config(tls_config)
                 .https_or_http()
                 .enable_http2()
                 .build()
@@ -322,11 +346,17 @@ impl StreamProducer {
     pub async fn connect(&self) -> Result<ProducerStream, ProducerError> {
         // Use the URL as-is - it should be the full endpoint URL including path
         // e.g., "http://scry-platform:8080/events/cdc/binary"
-        let uri: Uri = self.config.url
+        let uri: Uri = self
+            .config
+            .url
             .parse()
             .map_err(|e| ProducerError::ConnectionFailed(format!("Invalid URL: {}", e)))?;
 
-        let auth_header = self.config.auth_token.as_ref().map(|t| format!("Bearer {}", t));
+        let auth_header = self
+            .config
+            .auth_token
+            .as_ref()
+            .map(|t| format!("Bearer {}", t));
         let shadow_id = self.config.shadow_id.clone();
 
         debug!(url = %uri, shadow_id = ?shadow_id, "Created producer stream");
@@ -381,7 +411,9 @@ impl StreamProducer {
 
         let request = request_builder
             .body(Full::new(Bytes::from(data)))
-            .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build {} request: {}", label, e)))?;
+            .map_err(|e| {
+                ProducerError::ConnectionFailed(format!("Failed to build {} request: {}", label, e))
+            })?;
 
         // Send the request with timeout
         let response = tokio::time::timeout(stream.timeout, stream.client.request(request))
@@ -415,8 +447,9 @@ impl StreamProducer {
         })?;
         let body_bytes = body.to_bytes();
 
-        let ack = serde_json::from_slice::<BatchAck>(&body_bytes)
-            .map_err(|e| ProducerError::InvalidResponse(format!("Failed to parse {} response: {}", label, e)))?;
+        let ack = serde_json::from_slice::<BatchAck>(&body_bytes).map_err(|e| {
+            ProducerError::InvalidResponse(format!("Failed to parse {} response: {}", label, e))
+        })?;
 
         stream.batches_sent += 1;
 
@@ -429,7 +462,8 @@ impl StreamProducer {
             batch_seq = ack.batch_seq,
             events = ack.events,
             total_sent = stream.batches_sent,
-            "{} sent successfully", label
+            "{} sent successfully",
+            label
         );
 
         Ok(ack)
@@ -459,7 +493,10 @@ impl StreamProducer {
         let mut backoff_ms = self.config.initial_backoff_ms;
 
         for attempt in 0..=self.config.max_retries {
-            match self.send_to_endpoint(stream, batch, uri.clone(), label).await {
+            match self
+                .send_to_endpoint(stream, batch, uri.clone(), label)
+                .await
+            {
                 Ok(ack) => return Ok(ack),
                 Err(e) => {
                     // Check if retryable
@@ -496,7 +533,9 @@ impl StreamProducer {
             }
         }
 
-        Err(last_error.unwrap_or(ProducerError::SendFailed("Max retries exceeded".to_string())))
+        Err(last_error.unwrap_or(ProducerError::SendFailed(
+            "Max retries exceeded".to_string(),
+        )))
     }
 
     /// Send a batch with automatic retry on transient failures.
@@ -506,7 +545,8 @@ impl StreamProducer {
         batch: &DatabaseEventBatch,
     ) -> Result<BatchAck, ProducerError> {
         let uri = stream.uri.clone();
-        self.send_with_retry_inner(stream, batch, uri, "batch").await
+        self.send_with_retry_inner(stream, batch, uri, "batch")
+            .await
     }
 
     /// Close the stream gracefully.
@@ -537,21 +577,24 @@ impl StreamProducer {
         batch: &DatabaseEventBatch,
     ) -> Result<BatchAck, ProducerError> {
         let ddl_uri = self.build_ddl_uri(&stream.uri)?;
-        self.send_to_endpoint(stream, batch, ddl_uri, "DDL batch").await
+        self.send_to_endpoint(stream, batch, ddl_uri, "DDL batch")
+            .await
     }
 
     /// Build the DDL endpoint URI from the base URI.
     ///
     /// Replaces the path component with `/events/ddl/binary`.
     fn build_ddl_uri(&self, base_uri: &Uri) -> Result<Uri, ProducerError> {
-        let authority = base_uri.authority()
-            .ok_or_else(|| ProducerError::ConnectionFailed("Missing authority in URI".to_string()))?;
+        let authority = base_uri.authority().ok_or_else(|| {
+            ProducerError::ConnectionFailed("Missing authority in URI".to_string())
+        })?;
 
         let scheme = base_uri.scheme_str().unwrap_or("http");
 
         let ddl_uri_str = format!("{}://{}/events/ddl/binary", scheme, authority);
 
-        ddl_uri_str.parse()
+        ddl_uri_str
+            .parse()
             .map_err(|e| ProducerError::ConnectionFailed(format!("Failed to build DDL URI: {}", e)))
     }
 
@@ -562,7 +605,8 @@ impl StreamProducer {
         batch: &DatabaseEventBatch,
     ) -> Result<BatchAck, ProducerError> {
         let ddl_uri = self.build_ddl_uri(&stream.uri)?;
-        self.send_with_retry_inner(stream, batch, ddl_uri, "DDL batch").await
+        self.send_with_retry_inner(stream, batch, ddl_uri, "DDL batch")
+            .await
     }
 }
 
