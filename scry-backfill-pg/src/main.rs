@@ -72,6 +72,10 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // rustls needs a process-default CryptoProvider before any TLS client is
+    // built (the producer may speak TLS to an https:// receiver).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let cli = Cli::parse();
 
     // Initialize logging
@@ -324,12 +328,16 @@ impl PostgresOrchestrator {
             "Initializing producer for scry-platform"
         );
 
-        let producer_config = ProducerConfig::new(&config.producer.endpoint)
+        let mut producer_config = ProducerConfig::new(&config.producer.endpoint)
             .with_auth_token_opt(config.producer.auth_token.as_deref())
             .with_shadow_id_opt(config.producer.shadow_id.as_deref())
             .with_connect_timeout(config.producer.connect_timeout_secs)
             .with_request_timeout(config.producer.request_timeout_secs)
             .with_max_retries(config.producer.max_retries);
+
+        if let Some(ca_path) = config.producer.tls_ca_cert_path.as_deref() {
+            producer_config = producer_config.with_tls_ca_cert(ca_path);
+        }
 
         let producer = StreamProducer::new(producer_config)
             .map_err(|e| anyhow!("Failed to create producer: {}", e))?;

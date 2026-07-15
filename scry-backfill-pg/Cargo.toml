@@ -61,6 +61,11 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 
+# TLS (producer -> receiver front door)
+rustls = { workspace = true }
+hyper-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
 # Utilities
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -75,3 +80,7 @@ mockall = { workspace = true }
 tempfile = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
+axum-server = { workspace = true }
+axum = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
